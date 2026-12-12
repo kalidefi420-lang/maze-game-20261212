@@ -1,615 +1,712 @@
-// All drawing: the hedge maze, Wren, the Golden Gate, HUD panels and the
-// title / clear / win / run-over screens. Canvas code only, no image files.
+// All drawing: the textured Ember Hedge, Wren and her lantern, the Golden
+// Gate's beacon, thorn tufts, amber doors, the HUD column and the title /
+// clear / win / over panels. Colours and the winning look parameters come
+// from config.js; speckle and leaves are hashed from coordinates so the
+// hedge texture is dense yet perfectly still between frames.
 
-import {
-  ACTION_BUTTON, COLOURS, COMPASS_BUTTON, LEVELS, MAZE_BOX, PANEL,
-  TOTAL_FIREFLIES, VIEW, formatTime,
-} from './config.js';
-import { cellKey } from './maze.js';
-import { drawMinimap, mapFillFraction } from './minimap.js';
-import { cellHash } from './random.js';
+import { VIEW, MAZE_BOX, HUD_BOX, BUTTONS, COLORS, LOOK, LEVELS, TOTAL_FIREFLIES, mazeOrigin, formatTime } from './config.js';
+import { DIRS, keyOf } from './maze.js';
+import { mapLitPercent, scoreOf, objectiveOf } from './world.js';
+import { isMuted } from './audio.js';
+import { drawMinimap } from './minimap.js';
+import { hash2 } from './random.js';
+import { shakeOffset } from './particles.js';
 
-export function mazeGeometry(maze) {
-  const cell = Math.min(MAZE_BOX.w / maze.cols, MAZE_BOX.h / maze.rows);
-  return {
-    cell,
-    originX: MAZE_BOX.x + (MAZE_BOX.w - cell * maze.cols) / 2,
-    originY: MAZE_BOX.y + (MAZE_BOX.h - cell * maze.rows) / 2,
-    width: cell * maze.cols,
-    height: cell * maze.rows,
-  };
+const fs = (n) => Math.round(n * LOOK.hudScale);
+const font = (weight, n) => `${weight} ${fs(n)}px system-ui, sans-serif`;
+
+function roundRect(ctx, x, y, w, h, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
 }
 
-export function cellCenter(geo, x, y) {
-  return { x: geo.originX + (x + 0.5) * geo.cell, y: geo.originY + (y + 0.5) * geo.cell, cell: geo.cell };
+function glow(ctx, x, y, radius, inner, outer = 'rgba(255,190,70,0)') {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  g.addColorStop(0, inner);
+  g.addColorStop(1, outer);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
 }
 
-export function cellAtPixel(geo, maze, px, py) {
-  const x = Math.floor((px - geo.originX) / geo.cell);
-  const y = Math.floor((py - geo.originY) / geo.cell);
-  if (x < 0 || y < 0 || x >= maze.cols || y >= maze.rows) return null;
-  return { x, y };
-}
-
-function text(ctx, value, x, y, { size = 20, colour = COLOURS.text, weight = 600, align = 'left' } = {}) {
-  ctx.save();
-  ctx.font = `${weight} ${size}px system-ui, sans-serif`;
-  ctx.fillStyle = colour;
-  ctx.textAlign = align;
-  ctx.textBaseline = 'middle';
-  ctx.fillText(value, x, y);
-  ctx.restore();
-}
-
-function wrapText(ctx, value, x, y, maxWidth, lineHeight, options) {
-  const words = value.split(' ');
-  let line = '';
-  let cursorY = y;
-  for (const word of words) {
-    const trial = line ? `${line} ${word}` : word;
-    ctx.save();
-    ctx.font = `${options.weight || 600} ${options.size || 20}px system-ui, sans-serif`;
-    const tooWide = ctx.measureText(trial).width > maxWidth;
-    ctx.restore();
-    if (tooWide && line) {
-      text(ctx, line, x, cursorY, options);
-      line = word;
-      cursorY += lineHeight;
-    } else {
-      line = trial;
-    }
-  }
-  if (line) text(ctx, line, x, cursorY, options);
-  return cursorY;
-}
-
-function drawFloors(ctx, world, geo) {
-  const { maze } = world;
-  const deadEnd = world.screen === 'play' ? world.facingDeadEnd() : null;
-  for (let y = 0; y < maze.rows; y++) {
-    for (let x = 0; x < maze.cols; x++) {
-      const key = cellKey(x, y);
-      let colour = COLOURS.floorUnseen;
-      if (world.visited.has(key)) colour = cellHash(x, y) > 0.5 ? COLOURS.floorVisited : '#43371f';
-      else if (world.seen.has(key)) colour = COLOURS.floorSeen;
-      ctx.fillStyle = colour;
-      ctx.fillRect(geo.originX + x * geo.cell, geo.originY + y * geo.cell, geo.cell + 1, geo.cell + 1);
-      if (world.visited.has(key)) {
-        ctx.strokeStyle = 'rgba(255,201,77,0.16)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(geo.originX + x * geo.cell + 2, geo.originY + y * geo.cell + 2, geo.cell - 4, geo.cell - 4);
-      }
-    }
-  }
-  if (deadEnd) {
-    const pulse = 0.16 + 0.1 * Math.sin(world.simTime * 5);
-    ctx.fillStyle = `rgba(6,10,14,${pulse + 0.18})`;
-    ctx.fillRect(geo.originX + deadEnd.x * geo.cell, geo.originY + deadEnd.y * geo.cell, geo.cell, geo.cell);
-    const centre = cellCenter(geo, deadEnd.x, deadEnd.y);
-    text(ctx, 'dead end', centre.x, centre.y, {
-      size: Math.max(11, geo.cell * 0.3), colour: 'rgba(243,234,210,0.55)', align: 'center', weight: 700,
-    });
-  }
-}
-
-function wallSegment(ctx, x1, y1, x2, y2, thickness) {
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = COLOURS.hedgeDark;
-  ctx.lineWidth = thickness + 4;
-  ctx.beginPath(); ctx.moveTo(x1, y1 + 3); ctx.lineTo(x2, y2 + 3); ctx.stroke();
-  ctx.strokeStyle = COLOURS.hedge;
-  ctx.lineWidth = thickness;
-  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-  ctx.strokeStyle = COLOURS.hedgeTop;
-  ctx.lineWidth = Math.max(2.5, thickness * 0.34);
-  ctx.beginPath(); ctx.moveTo(x1, y1 - thickness * 0.24); ctx.lineTo(x2, y2 - thickness * 0.24); ctx.stroke();
-}
-
-function drawHedges(ctx, world, geo) {
-  const { maze } = world;
-  const thickness = Math.max(9, Math.min(17, geo.cell * 0.3));
-  for (let y = 0; y < maze.rows; y++) {
-    for (let x = 0; x < maze.cols; x++) {
-      const cell = maze.cells[y][x];
-      const left = geo.originX + x * geo.cell;
-      const top = geo.originY + y * geo.cell;
-      if (cell.walls.n) wallSegment(ctx, left, top, left + geo.cell, top, thickness);
-      if (cell.walls.w) wallSegment(ctx, left, top, left, top + geo.cell, thickness);
-      if (x === maze.cols - 1 && cell.walls.e) wallSegment(ctx, left + geo.cell, top, left + geo.cell, top + geo.cell, thickness);
-      if (y === maze.rows - 1 && cell.walls.s) wallSegment(ctx, left, top + geo.cell, left + geo.cell, top + geo.cell, thickness);
-    }
-  }
-}
-
-function drawThorns(ctx, world, geo) {
-  for (const key of world.maze.thorns) {
-    const [x, y] = key.split(',').map(Number);
-    const centre = cellCenter(geo, x, y);
-    const r = geo.cell * 0.34;
-    ctx.save();
-    ctx.fillStyle = 'rgba(90,18,28,0.85)';
-    ctx.beginPath(); ctx.arc(centre.x, centre.y, r, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = COLOURS.thornTip;
-    ctx.lineWidth = Math.max(2, geo.cell * 0.055);
-    ctx.lineCap = 'round';
-    for (let i = 0; i < 8; i++) {
-      const angle = (i / 8) * Math.PI * 2 + cellHash(x, y, 3) * 0.6;
+function drawFloor(ctx, world, o) {
+  const level = world.level;
+  const dots = Math.max(2, Math.round(9 * LOOK.floorTexture));
+  for (let y = 0; y < level.h; y++) for (let x = 0; x < level.w; x++) {
+    const k = keyOf(x, y);
+    const px = o.x + x * o.cell, py = o.y + y * o.cell;
+    const lit = world.visited.has(k);
+    ctx.fillStyle = lit
+      ? ((x + y) % 2 ? COLORS.floorVisited : COLORS.floorVisitedAlt)
+      : world.seen.has(k) ? COLORS.floorSeen : COLORS.floorDark;
+    ctx.fillRect(px, py, o.cell, o.cell);
+    for (let i = 0; i < dots; i++) {
+      const hx = hash2(x * 31 + i, y * 17, 5), hy = hash2(x * 13, y * 29 + i, 9);
+      ctx.fillStyle = lit
+        ? (i % 2 ? 'rgba(122,84,32,0.20)' : 'rgba(255,248,220,0.28)')
+        : (i % 2 ? 'rgba(190,230,200,0.08)' : 'rgba(0,0,0,0.22)');
       ctx.beginPath();
-      ctx.moveTo(centre.x + Math.cos(angle) * r * 0.25, centre.y + Math.sin(angle) * r * 0.25);
-      ctx.lineTo(centre.x + Math.cos(angle) * r * 1.12, centre.y + Math.sin(angle) * r * 1.12);
-      ctx.stroke();
+      ctx.arc(px + hx * o.cell, py + hy * o.cell, 1.4, 0, Math.PI * 2);
+      ctx.fill();
     }
-    ctx.fillStyle = COLOURS.thorn;
-    ctx.beginPath(); ctx.arc(centre.x, centre.y, r * 0.34, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-}
-
-function drawKeyIcon(ctx, cx, cy, scale, colour = COLOURS.gold) {
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(-0.6);
-  ctx.strokeStyle = colour;
-  ctx.lineWidth = Math.max(2.5, scale * 0.16);
-  ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.arc(-scale * 0.42, 0, scale * 0.34, 0, Math.PI * 2); ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(-scale * 0.1, 0);
-  ctx.lineTo(scale * 0.72, 0);
-  ctx.moveTo(scale * 0.42, 0); ctx.lineTo(scale * 0.42, scale * 0.34);
-  ctx.moveTo(scale * 0.72, 0); ctx.lineTo(scale * 0.72, scale * 0.44);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawKeysAndFireflies(ctx, world, geo) {
-  for (const keyItem of world.maze.keys) {
-    if (keyItem.taken) continue;
-    const centre = cellCenter(geo, keyItem.x, keyItem.y);
-    const bob = Math.sin(world.simTime * 3 + keyItem.id) * geo.cell * 0.05;
-    const glow = ctx.createRadialGradient(centre.x, centre.y, 2, centre.x, centre.y, geo.cell * 0.62);
-    glow.addColorStop(0, 'rgba(255,201,77,0.5)');
-    glow.addColorStop(1, 'rgba(255,201,77,0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath(); ctx.arc(centre.x, centre.y, geo.cell * 0.62, 0, Math.PI * 2); ctx.fill();
-    drawKeyIcon(ctx, centre.x, centre.y + bob, geo.cell * 0.52);
-  }
-  for (const fly of world.maze.fireflies) {
-    if (fly.taken) continue;
-    const centre = cellCenter(geo, fly.x, fly.y);
-    const phase = cellHash(fly.x, fly.y, 7) * Math.PI * 2;
-    const dx = Math.sin(world.simTime * 1.7 + phase) * geo.cell * 0.18;
-    const dy = Math.cos(world.simTime * 2.3 + phase) * geo.cell * 0.14;
-    const glow = ctx.createRadialGradient(centre.x + dx, centre.y + dy, 1, centre.x + dx, centre.y + dy, geo.cell * 0.42);
-    glow.addColorStop(0, 'rgba(255,233,168,0.95)');
-    glow.addColorStop(0.35, 'rgba(255,201,77,0.45)');
-    glow.addColorStop(1, 'rgba(255,201,77,0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath(); ctx.arc(centre.x + dx, centre.y + dy, geo.cell * 0.42, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = COLOURS.goldBright;
-    ctx.beginPath(); ctx.arc(centre.x + dx, centre.y + dy, Math.max(2.6, geo.cell * 0.09), 0, Math.PI * 2); ctx.fill();
-  }
-}
-
-function drawGoldenGate(ctx, world, geo) {
-  const centre = cellCenter(geo, world.maze.exit.x, world.maze.exit.y);
-  const pulse = 0.72 + 0.28 * Math.sin(world.simTime * 3.2);
-  const flare = world.compassActive ? 1.7 : 1;
-  // Beacon column of light so the way out is findable from anywhere.
-  const beam = ctx.createLinearGradient(0, geo.originY, 0, centre.y);
-  beam.addColorStop(0, 'rgba(255,201,77,0)');
-  beam.addColorStop(1, `rgba(255,201,77,${0.34 * pulse * flare})`);
-  ctx.fillStyle = beam;
-  const beamWidth = geo.cell * 0.72 * flare;
-  ctx.fillRect(centre.x - beamWidth / 2, geo.originY, beamWidth, centre.y - geo.originY);
-
-  const glow = ctx.createRadialGradient(centre.x, centre.y, 2, centre.x, centre.y, geo.cell * 1.25);
-  glow.addColorStop(0, `rgba(255,233,168,${0.75 * pulse})`);
-  glow.addColorStop(1, 'rgba(255,201,77,0)');
-  ctx.fillStyle = glow;
-  ctx.beginPath(); ctx.arc(centre.x, centre.y, geo.cell * 1.25, 0, Math.PI * 2); ctx.fill();
-
-  const w = geo.cell * 0.78;
-  const h = geo.cell * 0.94;
-  ctx.save();
-  ctx.strokeStyle = COLOURS.gold;
-  ctx.lineWidth = Math.max(4, geo.cell * 0.13);
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(centre.x - w / 2, centre.y + h / 2);
-  ctx.lineTo(centre.x - w / 2, centre.y - h * 0.12);
-  ctx.arc(centre.x, centre.y - h * 0.12, w / 2, Math.PI, 0);
-  ctx.lineTo(centre.x + w / 2, centre.y + h / 2);
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(255,233,168,0.9)';
-  ctx.lineWidth = Math.max(2, geo.cell * 0.05);
-  for (const offset of [-0.22, 0, 0.22]) {
-    ctx.beginPath();
-    ctx.moveTo(centre.x + w * offset, centre.y - h * 0.42);
-    ctx.lineTo(centre.x + w * offset, centre.y + h / 2);
-    ctx.stroke();
-  }
-  ctx.fillStyle = COLOURS.goldBright;
-  ctx.beginPath(); ctx.arc(centre.x, centre.y - h * 0.52, Math.max(3.5, geo.cell * 0.11), 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
-  text(ctx, 'GATE', Math.min(centre.x, geo.originX + geo.width - geo.cell * 0.55),
-    centre.y + h / 2 + Math.max(9, geo.cell * 0.24), {
-    size: Math.max(11, geo.cell * 0.3), colour: COLOURS.gold, align: 'center', weight: 800,
-  });
-}
-
-function drawDoors(ctx, world, geo) {
-  for (const door of world.maze.doors) {
-    const a = cellCenter(geo, door.ax, door.ay);
-    const b = cellCenter(geo, door.bx, door.by);
-    const vertical = door.ax !== door.bx;
-    const rattle = door.rattle > 0 ? Math.sin(world.simTime * 70) * 2.2 * door.rattle : 0;
-    const cx = (a.x + b.x) / 2 + (vertical ? rattle : 0);
-    const cy = (a.y + b.y) / 2 + (vertical ? 0 : rattle);
-    const span = geo.cell * 1.0;
-    const depth = geo.cell * 0.46;
-    ctx.save();
-    ctx.translate(cx, cy);
-    if (!vertical) ctx.rotate(Math.PI / 2);
-    if (door.open) {
-      // Two amber panels swung wide, gold frame still standing in the gap.
-      ctx.fillStyle = COLOURS.amberDoor;
-      ctx.strokeStyle = COLOURS.goldBright;
-      ctx.lineWidth = Math.max(2, geo.cell * 0.05);
-      for (const side of [-1, 1]) {
-        ctx.save();
-        ctx.translate(0, side * span / 2);
-        ctx.rotate(side * 0.85);
-        ctx.beginPath(); ctx.roundRect(-depth / 2, side < 0 ? 0 : -span / 2, depth, span / 2, 4);
-        ctx.fill(); ctx.stroke();
-        ctx.restore();
+    if (lit) {
+      // Grass tufts and the odd stone, hashed still — parchment with life.
+      if (hash2(x * 7, y * 11, 91) < 0.34) {
+        const gx = px + (0.2 + hash2(x, y, 92) * 0.6) * o.cell;
+        const gy = py + (0.6 + hash2(y, x, 93) * 0.3) * o.cell;
+        const sway = (hash2(x * 3, y * 5, 97) - 0.5) * 0.16;
+        ctx.strokeStyle = 'rgba(74,116,52,0.38)';
+        ctx.lineWidth = 1.5;
+        ctx.lineCap = 'round';
+        for (const lean of [-0.10 + sway, sway, 0.10 + sway]) {
+          ctx.beginPath();
+          ctx.moveTo(gx + lean * o.cell * 0.4, gy);
+          ctx.quadraticCurveTo(gx + lean * o.cell, gy - o.cell * 0.11,
+            gx + lean * o.cell * 1.5, gy - o.cell * 0.19);
+          ctx.stroke();
+        }
       }
-      ctx.strokeStyle = COLOURS.gold;
-      ctx.lineWidth = Math.max(3, geo.cell * 0.08);
-      ctx.strokeRect(-depth / 2, -span / 2, depth, span);
-      text(ctx, 'OPEN', 0, 0, { size: Math.max(11, geo.cell * 0.3), colour: COLOURS.goldBright, align: 'center', weight: 800 });
-    } else {
-      ctx.fillStyle = '#6e4a16';
-      ctx.beginPath(); ctx.roundRect(-depth / 2, -span / 2, depth, span, 5); ctx.fill();
-      ctx.strokeStyle = COLOURS.gold;
-      ctx.lineWidth = Math.max(2.5, geo.cell * 0.07);
-      for (const offset of [-0.32, -0.11, 0.11, 0.32]) {
+      if (hash2(x * 13, y * 7, 94) < 0.20) {
+        ctx.fillStyle = 'rgba(140,118,92,0.55)';
         ctx.beginPath();
-        ctx.moveTo(offset * span * 0.42, -span / 2 + 3);
-        ctx.lineTo(offset * span * 0.42, span / 2 - 3);
-        ctx.stroke();
+        ctx.ellipse(px + (0.25 + hash2(x, y, 95) * 0.5) * o.cell,
+          py + (0.3 + hash2(y, x, 96) * 0.4) * o.cell,
+          o.cell * 0.09, o.cell * 0.06, 0.4, 0, Math.PI * 2);
+        ctx.fill();
       }
-      ctx.strokeStyle = '#3d2a0c';
-      ctx.lineWidth = Math.max(3, geo.cell * 0.09);
-      ctx.beginPath(); ctx.moveTo(-depth / 2, -span * 0.28); ctx.lineTo(depth / 2, -span * 0.28); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(-depth / 2, span * 0.28); ctx.lineTo(depth / 2, span * 0.28); ctx.stroke();
-      // Keyhole plate in the middle.
-      ctx.fillStyle = COLOURS.goldBright;
-      ctx.beginPath(); ctx.arc(0, -geo.cell * 0.06, Math.max(3.4, geo.cell * 0.1), 0, Math.PI * 2); ctx.fill();
-      ctx.fillRect(-Math.max(1.6, geo.cell * 0.04), -geo.cell * 0.06, Math.max(3.2, geo.cell * 0.08), geo.cell * 0.2);
+      ctx.strokeStyle = COLORS.floorVisitedEdge;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(px + 1.5, py + 1.5, o.cell - 3, o.cell - 3);
     }
-    ctx.restore();
   }
 }
 
-function drawWren(ctx, world, geo, juice) {
-  const centre = cellCenter(geo, world.renderPos.x, world.renderPos.y);
-  const cell = geo.cell;
-  // Lantern light spilling over the hedge.
-  const glow = ctx.createRadialGradient(centre.x, centre.y, 4, centre.x, centre.y, cell * 2.15);
-  glow.addColorStop(0, 'rgba(255,190,90,0.34)');
-  glow.addColorStop(0.55, 'rgba(255,170,70,0.13)');
-  glow.addColorStop(1, 'rgba(255,170,70,0)');
-  ctx.fillStyle = glow;
-  ctx.beginPath(); ctx.arc(centre.x, centre.y, cell * 2.15, 0, Math.PI * 2); ctx.fill();
-
-  const bob = world.slide ? Math.abs(Math.sin(world.slide.t * Math.PI)) * cell * 0.07 : Math.sin(world.simTime * 2.4) * cell * 0.02;
-  const squashX = 1 + juice.squash * 0.16;
-  const squashY = 1 - juice.squash * 0.16;
-  ctx.save();
-  ctx.translate(centre.x, centre.y + cell * 0.34);
-  ctx.fillStyle = 'rgba(0,0,0,0.35)';
-  ctx.beginPath(); ctx.ellipse(0, 0, cell * 0.3, cell * 0.1, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.scale(squashX, squashY);
-  ctx.translate(0, -bob);
-  // Cloak.
-  ctx.fillStyle = COLOURS.cloak;
-  ctx.beginPath();
-  ctx.moveTo(-cell * 0.3, 0);
-  ctx.quadraticCurveTo(-cell * 0.34, -cell * 0.52, 0, -cell * 0.62);
-  ctx.quadraticCurveTo(cell * 0.34, -cell * 0.52, cell * 0.3, 0);
-  ctx.quadraticCurveTo(0, cell * 0.1, -cell * 0.3, 0);
-  ctx.fill();
-  ctx.fillStyle = COLOURS.cloakDark;
-  ctx.beginPath();
-  ctx.moveTo(-cell * 0.3, 0);
-  ctx.quadraticCurveTo(0, -cell * 0.18, cell * 0.3, 0);
-  ctx.quadraticCurveTo(0, cell * 0.1, -cell * 0.3, 0);
-  ctx.fill();
-  // Hood and face, eyes toward the facing direction.
-  ctx.fillStyle = COLOURS.cloakDark;
-  ctx.beginPath(); ctx.arc(0, -cell * 0.56, cell * 0.27, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = COLOURS.skin;
-  ctx.beginPath(); ctx.arc(0, -cell * 0.52, cell * 0.19, 0, Math.PI * 2); ctx.fill();
-  const look = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }[world.facing];
-  ctx.fillStyle = '#2b2118';
-  for (const side of [-1, 1]) {
-    ctx.beginPath();
-    ctx.arc(side * cell * 0.07 + look[0] * cell * 0.045, -cell * 0.54 + look[1] * cell * 0.04,
-      Math.max(1.8, cell * 0.035), 0, Math.PI * 2);
-    ctx.fill();
+function wallSegments(level) {
+  const segs = [];
+  for (let y = 0; y < level.h; y++) for (let x = 0; x < level.w; x++) {
+    const w = level.walls[y * level.w + x];
+    if (w & 1) segs.push([x, y, x + 1, y]);
+    if (w & 8) segs.push([x, y, x, y + 1]);
+    if (x === level.w - 1 && (w & 2)) segs.push([x + 1, y, x + 1, y + 1]);
+    if (y === level.h - 1 && (w & 4)) segs.push([x, y + 1, x + 1, y + 1]);
   }
-  // The lantern, held out to one side with a living flame.
-  const lx = cell * 0.38;
-  const ly = -cell * 0.3 + Math.sin(world.simTime * 3.1) * cell * 0.02;
-  ctx.strokeStyle = '#3d2a0c';
-  ctx.lineWidth = Math.max(2, cell * 0.045);
-  ctx.beginPath(); ctx.moveTo(cell * 0.2, -cell * 0.42); ctx.lineTo(lx, ly - cell * 0.16); ctx.stroke();
-  ctx.fillStyle = '#54380f';
-  ctx.beginPath(); ctx.roundRect(lx - cell * 0.11, ly - cell * 0.16, cell * 0.22, cell * 0.3, 3); ctx.fill();
-  const flame = 0.8 + 0.2 * Math.sin(world.simTime * 9);
-  ctx.fillStyle = COLOURS.goldBright;
-  ctx.beginPath(); ctx.ellipse(lx, ly, cell * 0.055 * flame, cell * 0.09 * flame, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
-
-  if (world.compassActive) drawCompassArrow(ctx, world, geo, centre);
+  return segs;
 }
 
-function drawCompassArrow(ctx, world, geo, centre) {
-  const exit = cellCenter(geo, world.maze.exit.x, world.maze.exit.y);
-  const angle = Math.atan2(exit.y - centre.y, exit.x - centre.x);
-  const length = geo.cell * 1.7 * (1 + 0.08 * Math.sin(world.simTime * 6));
-  const tipX = centre.x + Math.cos(angle) * length;
-  const tipY = centre.y + Math.sin(angle) * length;
-  ctx.save();
-  ctx.strokeStyle = COLOURS.gold;
-  ctx.fillStyle = COLOURS.gold;
-  ctx.lineWidth = Math.max(4, geo.cell * 0.11);
+function drawHedge(ctx, world, o) {
+  const level = world.level;
+  const t = o.cell * 0.30 * LOOK.wallThickness;
+  const segs = wallSegments(level);
   ctx.lineCap = 'round';
-  ctx.shadowColor = 'rgba(255,201,77,0.9)';
-  ctx.shadowBlur = 14;
+  const line = (s, width, color, dx = 0, dy = 0) => {
+    ctx.beginPath();
+    ctx.moveTo(o.x + s[0] * o.cell + dx, o.y + s[1] * o.cell + dy);
+    ctx.lineTo(o.x + s[2] * o.cell + dx, o.y + s[3] * o.cell + dy);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  };
+  for (const s of segs) line(s, t * 1.10, 'rgba(20,26,10,0.38)', 0, 4); // soft shadow
+  for (const s of segs) line(s, t, COLORS.hedgeDark); // dark outline
+  for (const s of segs) line(s, t * 0.78, COLORS.hedgeMid, 0, -t * 0.08);
+  for (const s of segs) line(s, t * 0.36, COLORS.hedgeLight, 0, -t * 0.16);
+  // Dense deterministic speckle: light and dark dots along every segment.
+  const dots = Math.max(4, Math.round((o.cell / 4) * LOOK.hedgeTexture));
+  for (const s of segs) {
+    const horiz = s[1] === s[3];
+    for (let i = 0; i < dots; i++) {
+      const along = hash2(s[0] * 7 + i, s[1] * 11 + s[2], 21);
+      const across = (hash2(s[0] * 13, s[1] * 7 + i, 33) - 0.5) * t * 0.72;
+      const cx = o.x + (s[0] + (s[2] - s[0]) * along) * o.cell + (horiz ? 0 : across);
+      const cy = o.y + (s[1] + (s[3] - s[1]) * along) * o.cell + (horiz ? across : 0);
+      ctx.fillStyle = i % 2 ? 'rgba(195,255,210,0.36)' : 'rgba(2,20,12,0.42)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 1.3 + hash2(i, s[0] + s[1], 44) * 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Leaf clusters: small rotated ellipses where the hash says grow.
+    if (hash2(s[0] * 3, s[1] * 5 + s[2] + s[3], 55) < LOOK.leafClusters) {
+      for (let i = 0; i < 3; i++) {
+        const along = 0.18 + hash2(s[0] + i * 9, s[1] * 3, 66) * 0.64;
+        const cx = o.x + (s[0] + (s[2] - s[0]) * along) * o.cell;
+        const cy = o.y + (s[1] + (s[3] - s[1]) * along) * o.cell - t * 0.16;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(hash2(i, s[0] * 7 + s[1], 77) * Math.PI);
+        ctx.fillStyle = COLORS.leaf;
+        ctx.globalAlpha = 0.85;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, o.cell * 0.13, o.cell * 0.06, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+  // Bright top edge so every wall reads instantly, even shrunk.
+  for (const s of segs) {
+    const horiz = s[1] === s[3];
+    line(s, Math.max(2, t * 0.15 * LOOK.edgeHighlight), COLORS.hedgeEdge,
+      horiz ? 0 : -t * 0.30, horiz ? -t * 0.30 : 0);
+  }
+}
+
+// Small dark pill label so key objects name themselves at a glance.
+function pillLabel(ctx, cx, cy, text, size = 12, fg = '#ffe9a8') {
+  ctx.font = `800 ${size}px system-ui, sans-serif`;
+  const w = ctx.measureText(text).width + 14;
+  roundRect(ctx, cx - w / 2, cy - size * 0.78, w, size * 1.56, size * 0.78,
+    'rgba(16,24,14,0.88)', 'rgba(255,215,110,0.75)');
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.fillText(text, cx, cy + size * 0.36);
+}
+
+function drawGate(ctx, world, o, nowMs) {
+  const { exit } = world.level;
+  const cx = o.x + (exit.x + 0.5) * o.cell;
+  const cy = o.y + (exit.y + 0.5) * o.cell;
+  const pulse = 0.75 + Math.sin(nowMs / 420) * 0.25;
+  glow(ctx, cx, cy, o.cell * 1.45 * LOOK.gateGlow * pulse, 'rgba(255,205,80,0.46)');
+  const beam = ctx.createLinearGradient(0, o.y, 0, cy);
+  beam.addColorStop(0, 'rgba(255,215,110,0)');
+  beam.addColorStop(1, `rgba(255,215,110,${0.30 * pulse})`);
+  ctx.fillStyle = beam;
+  ctx.fillRect(cx - o.cell * 0.24, o.y, o.cell * 0.48, cy - o.y);
+  const w = o.cell * 0.86, h = o.cell * 1.0;
+  ctx.fillStyle = '#241a05';
   ctx.beginPath();
-  ctx.moveTo(centre.x + Math.cos(angle) * geo.cell * 0.55, centre.y + Math.sin(angle) * geo.cell * 0.55);
-  ctx.lineTo(tipX, tipY);
-  ctx.stroke();
-  ctx.translate(tipX, tipY);
-  ctx.rotate(angle);
-  ctx.beginPath();
-  ctx.moveTo(geo.cell * 0.34, 0);
-  ctx.lineTo(-geo.cell * 0.12, -geo.cell * 0.2);
-  ctx.lineTo(-geo.cell * 0.12, geo.cell * 0.2);
+  ctx.moveTo(cx - w / 2, cy + h / 2);
+  ctx.lineTo(cx - w / 2, cy - h * 0.12);
+  ctx.arc(cx, cy - h * 0.12, w / 2, Math.PI, 0);
+  ctx.lineTo(cx + w / 2, cy + h / 2);
   ctx.closePath();
   ctx.fill();
-  ctx.restore();
-}
-
-function drawHeart(ctx, cx, cy, size, filled, pop = 0) {
-  const s = size * (1 + pop * 0.35);
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(s / 20, s / 20);
-  ctx.fillStyle = filled ? COLOURS.heart : COLOURS.heartLost;
-  ctx.beginPath();
-  ctx.moveTo(0, 7);
-  ctx.bezierCurveTo(-13, -3, -8, -13, 0, -6);
-  ctx.bezierCurveTo(8, -13, 13, -3, 0, 7);
-  ctx.fill();
-  ctx.restore();
-}
-
-function drawHud(ctx, world, juice, ui) {
-  ctx.fillStyle = COLOURS.panel;
-  ctx.fillRect(PANEL.x, 0, PANEL.w, VIEW.height);
-  ctx.fillStyle = COLOURS.panelEdge;
-  ctx.fillRect(PANEL.x, 0, 3, VIEW.height);
-  const left = PANEL.x + 24;
-
-  text(ctx, 'EMBER LANTERN MAZE', left, 42, { size: 25, colour: COLOURS.gold, weight: 800 });
-  text(ctx, `Level ${world.levelIndex + 1}/3 · ${world.level.name}`, left, 74, { size: 20, colour: COLOURS.textDim });
-
-  text(ctx, 'TIME', left, 112, { size: 15, colour: COLOURS.textDim, weight: 800 });
-  text(ctx, formatTime(world.timer), left, 148, { size: 42, weight: 800 });
-  text(ctx, 'MOVES', left + 160, 112, { size: 15, colour: COLOURS.textDim, weight: 800 });
-  text(ctx, String(world.moves), left + 160, 148, { size: 42, weight: 800 });
-
-  for (let i = 0; i < 3; i++) {
-    drawHeart(ctx, left + 18 + i * 42, 196, 30, i < world.hearts, i === world.hearts ? juice.heartPop : 0);
-  }
-  text(ctx, `Fireflies ${world.levelFireflies}/${world.level.fireflies} · ${world.firefliesTotal}/${TOTAL_FIREFLIES}`,
-    left + 140, 196, { size: 19, colour: COLOURS.goldBright });
-
-  // Key slot.
-  ctx.save();
-  ctx.strokeStyle = COLOURS.panelEdge;
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.roundRect(left, 224, 168, 52, 10); ctx.stroke();
-  ctx.restore();
-  if (world.keysHeld.size > 0) {
-    drawKeyIcon(ctx, left + 40, 250, 30);
-    text(ctx, 'BRASS KEY', left + 74, 250, { size: 17, colour: COLOURS.gold, weight: 800 });
-  } else {
-    text(ctx, 'KEY SLOT', left + 84, 250, { size: 16, colour: COLOURS.textDim, align: 'center', weight: 700 });
-  }
-  text(ctx, `Map ${Math.round(mapFillFraction(world) * 100)}% lit`, left + 184, 250,
-    { size: 19, colour: COLOURS.textDim });
-
-  // Compass button with its three pips.
-  const btn = COMPASS_BUTTON;
-  ctx.save();
-  ctx.fillStyle = world.compassUses > 0 ? '#274436' : '#1a2620';
-  ctx.strokeStyle = world.compassActive ? COLOURS.gold : COLOURS.panelEdge;
-  ctx.lineWidth = world.compassActive ? 3 : 2;
-  ctx.beginPath(); ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 12); ctx.fill(); ctx.stroke();
-  ctx.strokeStyle = COLOURS.gold;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.arc(btn.x + 34, btn.y + btn.h / 2, 14, 0, Math.PI * 2); ctx.stroke();
-  ctx.fillStyle = COLOURS.gold;
-  ctx.beginPath();
-  ctx.moveTo(btn.x + 34, btn.y + btn.h / 2 - 11);
-  ctx.lineTo(btn.x + 40, btn.y + btn.h / 2 + 6);
-  ctx.lineTo(btn.x + 28, btn.y + btn.h / 2 + 6);
-  ctx.closePath(); ctx.fill();
-  ctx.restore();
-  text(ctx, 'COMPASS  (C)', btn.x + 62, btn.y + btn.h / 2, { size: 21, weight: 800 });
-  for (let i = 0; i < 3; i++) {
-    ctx.fillStyle = i < world.compassUses ? COLOURS.gold : '#3a4a40';
+  ctx.strokeStyle = COLORS.gold;
+  ctx.lineWidth = Math.max(3, o.cell * 0.09);
+  ctx.stroke();
+  ctx.strokeStyle = COLORS.goldDeep;
+  ctx.lineWidth = Math.max(2, o.cell * 0.05);
+  for (const f of [-0.22, 0, 0.22]) {
     ctx.beginPath();
-    ctx.arc(btn.x + btn.w - 78 + i * 30, btn.y + btn.h / 2, 9, 0, Math.PI * 2);
+    ctx.moveTo(cx + f * o.cell, cy - h * 0.34);
+    ctx.lineTo(cx + f * o.cell, cy + h / 2);
+    ctx.stroke();
+  }
+}
+
+// Labels draw after the hedge so nothing covers them.
+function drawLabels(ctx, world, o) {
+  const level = world.level;
+  const ex = o.x + (level.exit.x + 0.5) * o.cell;
+  const ey = o.y + (level.exit.y + 0.5) * o.cell;
+  pillLabel(ctx, ex, ey + o.cell * 0.72, '★ GATE',
+    Math.max(12, Math.round(o.cell * 0.26)));
+  for (const k of level.keys) {
+    if (k.taken) continue;
+    pillLabel(ctx, o.x + (k.x + 0.5) * o.cell, o.y + (k.y + 0.5) * o.cell + o.cell * 0.42,
+      'KEY', Math.max(10, Math.round(o.cell * 0.22)));
+  }
+  for (const d of level.doors) {
+    const mx = o.x + ((d.a.x + d.b.x) / 2 + 0.5) * o.cell;
+    const my = o.y + ((d.a.y + d.b.y) / 2 + 0.5) * o.cell;
+    pillLabel(ctx, mx, my - o.cell * 0.62, d.open ? 'OPEN' : 'DOOR',
+      Math.max(10, Math.round(o.cell * 0.22)), d.open ? '#b8f0c8' : '#ffd76a');
+  }
+}
+
+function drawKeyIcon(ctx, cx, cy, size, color = COLORS.goldBright) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(2.4, size * 0.16);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx - size * 0.34, cy, size * 0.30, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx - size * 0.08, cy);
+  ctx.lineTo(cx + size * 0.55, cy);
+  ctx.moveTo(cx + size * 0.34, cy);
+  ctx.lineTo(cx + size * 0.34, cy + size * 0.30);
+  ctx.moveTo(cx + size * 0.55, cy);
+  ctx.lineTo(cx + size * 0.55, cy + size * 0.38);
+  ctx.stroke();
+}
+
+function drawItems(ctx, world, o, nowMs, juice) {
+  const level = world.level;
+  for (const t of level.thorns) {
+    const cx = o.x + (t.x + 0.5) * o.cell, cy = o.y + (t.y + 0.5) * o.cell;
+    const r = o.cell * 0.36 * LOOK.thornScale;
+    ctx.fillStyle = COLORS.thornDark;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.thorn;
+    ctx.lineWidth = Math.max(2.4, o.cell * 0.06);
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2 + hash2(t.x, t.y, 3) * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#ff8fa3';
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(2, o.cell * 0.05), 0, Math.PI * 2);
     ctx.fill();
   }
-
-  text(ctx, 'MAP — FILLS AS YOU GO', left, 372, { size: 16, colour: COLOURS.textDim, weight: 800 });
-  drawMinimap(ctx, world, { x: left + 6, y: 392, w: 300, h: 178 });
-
-  text(ctx, 'Reach the Golden Gate', left, 604, { size: 22, colour: COLOURS.goldBright, weight: 800 });
-  wrapText(ctx, world.hint, left, 636, 312, 25, { size: 19, colour: COLOURS.text });
-  text(ctx, ui.muted ? 'WASD move · Click walk · P pause · M unmute' : 'WASD move · Click walk · P pause · M mute',
-    left, 692, { size: 15, colour: COLOURS.textDim });
-}
-
-function panelBox(ctx, width = 640, height = 440) {
-  const x = 460 - width / 2;
-  const y = 360 - height / 2;
-  ctx.save();
-  ctx.fillStyle = 'rgba(9,18,15,0.88)';
-  ctx.strokeStyle = COLOURS.gold;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.roundRect(x, y, width, height, 22); ctx.fill(); ctx.stroke();
-  ctx.restore();
-  return { x, y, width, height };
-}
-
-function actionButton(ctx, label) {
-  const btn = ACTION_BUTTON;
-  ctx.save();
-  ctx.fillStyle = '#b97e2c';
-  ctx.strokeStyle = COLOURS.goldBright;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 14); ctx.fill(); ctx.stroke();
-  ctx.restore();
-  text(ctx, label, btn.x + btn.w / 2, btn.y + btn.h / 2 + 1,
-    { size: 24, colour: '#1c1406', align: 'center', weight: 800 });
-}
-
-function statLine(ctx, y, label, value) {
-  text(ctx, label, 460 - 190, y, { size: 22, colour: COLOURS.textDim });
-  text(ctx, value, 460 + 190, y, { size: 26, align: 'right', weight: 800 });
-}
-
-function drawScreens(ctx, world) {
-  if (world.screen === 'title') {
-    panelBox(ctx, 660, 452);
-    text(ctx, 'EMBER LANTERN', 460, 196, { size: 62, colour: COLOURS.gold, align: 'center', weight: 800 });
-    text(ctx, 'MAZE', 460, 258, { size: 62, colour: COLOURS.text, align: 'center', weight: 800 });
-    text(ctx, 'Guide Wren through the Ember Hedge to the Golden Gate.', 460, 316,
-      { size: 22, align: 'center' });
-    text(ctx, '3 mazes · brass keys · thorn traps · a map that fills as you go', 460, 352,
-      { size: 19, colour: COLOURS.textDim, align: 'center' });
-    text(ctx, 'WASD / arrows move · Click to walk', 460, 404, { size: 22, align: 'center', weight: 700 });
-    text(ctx, 'C compass · P pause · M mute', 460, 438, { size: 22, align: 'center', weight: 700 });
-    actionButton(ctx, '▶  START THE RUN');
-    text(ctx, 'Press Space or click to start', 460, 606, { size: 18, colour: COLOURS.textDim, align: 'center' });
-  } else if (world.screen === 'paused') {
-    panelBox(ctx, 520, 330);
-    text(ctx, 'PAUSED', 460, 262, { size: 54, colour: COLOURS.gold, align: 'center', weight: 800 });
-    text(ctx, 'The lantern waits. The timer is stopped.', 460, 330, { size: 21, align: 'center' });
-    actionButton(ctx, 'RESUME');
-    text(ctx, 'Press P, Esc or Space', 460, 606, { size: 18, colour: COLOURS.textDim, align: 'center' });
-  } else if (world.screen === 'clear') {
-    panelBox(ctx, 600, 452);
-    text(ctx, 'GATE REACHED', 460, 204, { size: 52, colour: COLOURS.gold, align: 'center', weight: 800 });
-    text(ctx, `Level ${world.levelIndex + 1} clear — next: ${LEVELS[world.levelIndex + 1].name}`, 460, 262,
-      { size: 22, align: 'center' });
-    statLine(ctx, 326, 'Time so far', formatTime(world.timer));
-    statLine(ctx, 374, 'Moves', String(world.moves));
-    statLine(ctx, 422, 'Fireflies', `${world.firefliesTotal} / ${TOTAL_FIREFLIES}`);
-    actionButton(ctx, 'CONTINUE  →');
-    text(ctx, 'Press Space to continue', 460, 606, { size: 18, colour: COLOURS.textDim, align: 'center' });
-  } else if (world.screen === 'win') {
-    panelBox(ctx, 640, 452);
-    text(ctx, 'THE GATE OPENS', 460, 204, { size: 56, colour: COLOURS.gold, align: 'center', weight: 800 });
-    text(ctx, 'Wren crosses the Ember Hedge. Run complete!', 460, 262, { size: 22, align: 'center' });
-    statLine(ctx, 318, 'Total time', formatTime(world.timer));
-    statLine(ctx, 362, 'Total moves', String(world.moves));
-    statLine(ctx, 406, 'Fireflies', `${world.firefliesTotal} / ${TOTAL_FIREFLIES}`);
-    statLine(ctx, 450, 'Hearts left', '♥'.repeat(Math.max(0, world.hearts)) || '—');
-    if (world.best) {
-      text(ctx, `Best run this session: ${formatTime(world.best.time)} · ${world.best.moves} moves · ${world.best.fireflies} fireflies`,
-        460, 492, { size: 18, colour: COLOURS.textDim, align: 'center' });
+  for (const f of level.fireflies) {
+    if (f.taken) continue;
+    const drift = Math.sin(nowMs / 560 + f.x * 1.7 + f.y) * o.cell * 0.07;
+    const cx = o.x + (f.x + 0.5) * o.cell + drift;
+    const cy = o.y + (f.y + 0.5) * o.cell + Math.cos(nowMs / 700 + f.x) * o.cell * 0.05;
+    glow(ctx, cx, cy, o.cell * 0.46 * LOOK.fireflyGlow, 'rgba(255,220,120,0.55)');
+    ctx.fillStyle = 'rgba(255,246,200,0.85)';
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(cx + s * o.cell * 0.10, cy - o.cell * 0.07, o.cell * 0.10, o.cell * 0.05, s * 0.6, 0, Math.PI * 2);
+      ctx.fill();
     }
-    actionButton(ctx, 'NEW MAZE');
-    text(ctx, 'Press Space for a new maze', 460, 606, { size: 18, colour: COLOURS.textDim, align: 'center' });
-  } else if (world.screen === 'over') {
-    panelBox(ctx, 600, 420);
-    text(ctx, 'THE THORNS WIN', 460, 226, { size: 52, colour: COLOURS.heart, align: 'center', weight: 800 });
-    text(ctx, 'The hedge closes over the lantern light…', 460, 292, { size: 22, align: 'center' });
-    statLine(ctx, 356, 'Time', formatTime(world.timer));
-    statLine(ctx, 404, 'Moves', String(world.moves));
-    actionButton(ctx, 'RETRY LEVEL');
-    text(ctx, 'Hearts refilled — the timer keeps running', 460, 606,
-      { size: 18, colour: COLOURS.textDim, align: 'center' });
+    ctx.fillStyle = COLORS.goldBright;
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(3, o.cell * 0.09), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (const k of level.keys) {
+    if (k.taken) continue;
+    const cx = o.x + (k.x + 0.5) * o.cell;
+    const cy = o.y + (k.y + 0.5) * o.cell + Math.sin(nowMs / 480 + k.x) * 2.5;
+    glow(ctx, cx, cy, o.cell * 0.55, 'rgba(255,205,80,0.40)');
+    drawKeyIcon(ctx, cx, cy, o.cell * 0.62);
+  }
+  for (const d of level.doors) {
+    const mx = o.x + ((d.a.x + d.b.x) / 2 + 0.5) * o.cell;
+    const my = o.y + ((d.a.y + d.b.y) / 2 + 0.5) * o.cell;
+    const vertical = d.a.x !== d.b.x;
+    const rattle = juice.doorRattle && juice.doorRattle.door === d && juice.nowMs < juice.doorRattle.until
+      ? Math.sin(juice.nowMs / 18) * 2 : 0;
+    ctx.save();
+    ctx.translate(mx + (vertical ? rattle : 0), my + (vertical ? 0 : rattle));
+    if (!vertical) ctx.rotate(Math.PI / 2);
+    ctx.globalAlpha = d.open ? 0.38 : 1;
+    const w = o.cell * 0.40, h = o.cell * 0.96;
+    roundRect(ctx, -w / 2, -h / 2, w, h, 5, '#3a2708', COLORS.amberDoor);
+    ctx.strokeStyle = COLORS.gold;
+    ctx.lineWidth = Math.max(2.2, o.cell * 0.055);
+    for (const f of [-0.3, 0, 0.3]) {
+      ctx.beginPath();
+      ctx.moveTo(-w / 2 + 3, f * h);
+      ctx.lineTo(w / 2 - 3, f * h);
+      ctx.stroke();
+    }
+    ctx.fillStyle = COLORS.goldBright;
+    ctx.beginPath();
+    ctx.arc(0, -o.cell * 0.06, Math.max(3.4, o.cell * 0.09), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(-2, -o.cell * 0.02, 4, o.cell * 0.16);
+    ctx.restore();
+    ctx.globalAlpha = 1;
   }
 }
 
-export function drawGame(ctx, world, juice, ui = {}) {
-  const geo = mazeGeometry(world.maze);
-  const backdrop = ctx.createLinearGradient(0, 0, 0, VIEW.height);
-  backdrop.addColorStop(0, '#0d1a16');
-  backdrop.addColorStop(1, COLOURS.backdrop);
-  ctx.fillStyle = backdrop;
-  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-
-  const shake = juice.shakeOffset();
-  const zoom = 1 + juice.zoomPunch * 0.03;
-  ctx.save();
-  ctx.translate(460 + shake.x, 360 + shake.y);
-  ctx.scale(zoom, zoom);
-  ctx.translate(-460, -360);
-
-  // Maze ground and frame.
-  ctx.fillStyle = '#0e1a15';
+function drawWren(ctx, world, o, nowMs, juice) {
+  const cx = o.x + (world.player.fx + 0.5) * o.cell;
+  const cy = o.y + (world.player.fy + 0.5) * o.cell;
+  glow(ctx, cx, cy, o.cell * 1.55 * LOOK.lanternGlow, 'rgba(255,190,90,0.20)');
+  const u = o.cell * 0.60 * LOOK.wrenScale;
+  const squash = juice.nowMs < juice.squashUntil;
+  const bob = world.slide ? Math.abs(Math.sin(nowMs / 60)) * u * 0.05 : Math.sin(nowMs / 520) * u * 0.02;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
   ctx.beginPath();
-  ctx.roundRect(geo.originX - 14, geo.originY - 14, geo.width + 28, geo.height + 28, 18);
+  ctx.ellipse(cx, cy + u * 0.52, u * 0.42, u * 0.13, 0, 0, Math.PI * 2);
   ctx.fill();
-  drawFloors(ctx, world, geo);
-  drawThorns(ctx, world, geo);
-  drawKeysAndFireflies(ctx, world, geo);
-  drawGoldenGate(ctx, world, geo);
-  drawHedges(ctx, world, geo);
-  drawDoors(ctx, world, geo);
+  ctx.save();
+  ctx.translate(cx, cy - bob);
+  ctx.scale(squash ? 1.15 : 1, squash ? 0.85 : 1);
+  ctx.fillStyle = COLORS.cloak;
+  ctx.beginPath();
+  ctx.moveTo(-u * 0.40, u * 0.52);
+  ctx.quadraticCurveTo(-u * 0.46, -u * 0.30, 0, -u * 0.52);
+  ctx.quadraticCurveTo(u * 0.46, -u * 0.30, u * 0.40, u * 0.52);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#2a1650';
+  ctx.lineWidth = Math.max(2, u * 0.06);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.cloakDark;
+  ctx.beginPath();
+  ctx.arc(0, -u * 0.30, u * 0.30, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = '#f2c99a';
+  ctx.beginPath();
+  ctx.arc(0, -u * 0.24, u * 0.21, 0, Math.PI * 2);
+  ctx.fill();
+  const look = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] }[world.player.facing];
+  ctx.fillStyle = '#241a12';
+  for (const s of [-1, 1]) {
+    ctx.beginPath();
+    ctx.arc(s * u * 0.08 + look[0] * u * 0.04, -u * 0.25 + look[1] * u * 0.04, u * 0.032, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = COLORS.gold;
+  ctx.fillRect(-u * 0.20, -u * 0.04, u * 0.40, u * 0.10);
+  // The lantern, held out toward the facing side.
+  const lx = u * 0.52, ly = u * 0.16;
+  glow(ctx, lx, ly, u * 0.85 * LOOK.lanternGlow * 0.62, 'rgba(255,205,100,0.55)');
+  roundRect(ctx, lx - u * 0.13, ly - u * 0.17, u * 0.26, u * 0.34, 4, '#4a3208', COLORS.goldDeep);
+  ctx.fillStyle = '#ffe9a8';
+  ctx.beginPath();
+  ctx.arc(lx, ly, u * 0.085, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  pillLabel(ctx, cx, cy - u * 0.86, 'WREN', 11, '#e8dcff');
+  return { cx, cy };
+}
 
-  if (ui.hoverPath && ui.hoverPath.length) {
-    ctx.fillStyle = 'rgba(255,201,77,0.85)';
-    for (const cell of ui.hoverPath) {
-      const centre = cellCenter(geo, cell.x, cell.y);
-      ctx.beginPath(); ctx.arc(centre.x, centre.y, Math.max(3, geo.cell * 0.11), 0, Math.PI * 2); ctx.fill();
+function drawCompassArrow(ctx, world, o, nowMs) {
+  if (nowMs >= world.compassUntil) return;
+  const cx = o.x + (world.player.fx + 0.5) * o.cell;
+  const cy = o.y + (world.player.fy + 0.5) * o.cell;
+  const ex = o.x + (world.level.exit.x + 0.5) * o.cell;
+  const ey = o.y + (world.level.exit.y + 0.5) * o.cell;
+  const a = Math.atan2(ey - cy, ex - cx);
+  const len = o.cell * 1.7;
+  ctx.strokeStyle = COLORS.goldBright;
+  ctx.fillStyle = COLORS.goldBright;
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx + Math.cos(a) * o.cell * 0.4, cy + Math.sin(a) * o.cell * 0.4);
+  ctx.lineTo(cx + Math.cos(a) * len, cy + Math.sin(a) * len);
+  ctx.stroke();
+  const tipX = cx + Math.cos(a) * (len + 18), tipY = cy + Math.sin(a) * (len + 18);
+  const baseX = cx + Math.cos(a) * (len - 6), baseY = cy + Math.sin(a) * (len - 6);
+  const perpX = -Math.sin(a) * 10, perpY = Math.cos(a) * 10;
+  ctx.beginPath();
+  ctx.moveTo(tipX, tipY);
+  ctx.lineTo(baseX + perpX, baseY + perpY);
+  ctx.lineTo(baseX - perpX, baseY - perpY);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawDeadEndTelegraph(ctx, world, o, nowMs) {
+  if (world.screen !== 'play') return;
+  const dir = DIRS.find((d) => d.name === world.player.facing);
+  const { x, y } = world.player;
+  if (world.level.walls[y * world.level.w + x] & dir.wall) return;
+  const nx = x + dir.dx, ny = y + dir.dy;
+  const degree = DIRS.filter((d) => !(world.level.walls[ny * world.level.w + nx] & d.wall)).length;
+  if (degree !== 1 || (nx === world.level.exit.x && ny === world.level.exit.y)) return;
+  const px = o.x + nx * o.cell, py = o.y + ny * o.cell;
+  ctx.fillStyle = `rgba(4,10,8,${0.22 + Math.sin(nowMs / 300) * 0.06})`;
+  ctx.fillRect(px, py, o.cell, o.cell);
+}
+
+function heart(ctx, cx, cy, size, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + size * 0.42);
+  ctx.bezierCurveTo(cx - size * 0.85, cy - size * 0.05, cx - size * 0.42, cy - size * 0.72, cx, cy - size * 0.28);
+  ctx.bezierCurveTo(cx + size * 0.42, cy - size * 0.72, cx + size * 0.85, cy - size * 0.05, cx, cy + size * 0.42);
+  ctx.fill();
+}
+
+function wrapText(ctx, text, x, y, maxWidth, lineHeight, maxLines = 2) {
+  const words = text.split(' ');
+  let line = '', lines = 0;
+  for (const word of words) {
+    const test = line ? `${line} ${word}` : word;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      ctx.fillText(line, x, y + lines * lineHeight);
+      lines++;
+      line = word;
+      if (lines >= maxLines) return;
+    } else line = test;
+  }
+  if (line && lines < maxLines) ctx.fillText(line, x, y + lines * lineHeight);
+}
+
+function drawHud(ctx, world, juice) {
+  const x = HUD_BOX.x;
+  ctx.fillStyle = COLORS.hudPanel;
+  ctx.fillRect(906, 0, VIEW.w - 906, VIEW.h);
+  ctx.strokeStyle = 'rgba(140,190,160,0.25)';
+  ctx.beginPath();
+  ctx.moveTo(906, 0);
+  ctx.lineTo(906, VIEW.h);
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffe14d';
+  ctx.font = font(800, 24);
+  ctx.fillText('EMBER LANTERN MAZE', x, 34);
+  ctx.fillStyle = COLORS.creamDim;
+  ctx.font = font(600, 18);
+  ctx.fillText(`Level ${world.levelIndex + 1}/3 · ${LEVELS[world.levelIndex].name}`, x, 58);
+  // Four stat boxes: the run is timed, counted, scored, and has a par.
+  const stat = (bx, by, label, value, color) => {
+    roundRect(ctx, bx, by, 166, 50, 10, 'rgba(255,255,255,0.05)', 'rgba(140,190,160,0.30)');
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(700, 13);
+    ctx.fillText(label, bx + 12, by + 18);
+    ctx.fillStyle = color;
+    ctx.font = font(800, 27);
+    ctx.fillText(value, bx + 12, by + 44);
+  };
+  stat(x, 66, 'TIME', formatTime(world.timeMs), COLORS.cream);
+  stat(x + 176, 66, 'MOVES', String(world.moves), COLORS.cream);
+  stat(x, 122, 'SCORE', String(scoreOf(world)), '#ffd76a');
+  stat(x + 176, 122, 'PAR MOVES', String(LEVELS[world.levelIndex].par), '#9fe8b4');
+  const pop = juice.nowMs < juice.heartPopUntil ? 1.35 : 1;
+  for (let i = 0; i < 3; i++) {
+    heart(ctx, x + 16 + i * 40, 194, 16 * (i === world.hearts ? pop : 1),
+      i < world.hearts ? COLORS.heart : COLORS.heartEmpty);
+  }
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = font(700, 17);
+  ctx.textAlign = 'right';
+  const total = world.bankedFireflies + world.levelFireflies;
+  ctx.fillText(`Fireflies ${world.levelFireflies}/${LEVELS[world.levelIndex].fireflies} · ${total}/${TOTAL_FIREFLIES}`, x + HUD_BOX.w, 201);
+  ctx.textAlign = 'left';
+  // Key slot + map progress.
+  roundRect(ctx, x, 210, 166, 38, 10, 'rgba(255,255,255,0.04)',
+    world.keysHeld ? COLORS.gold : 'rgba(160,190,170,0.35)');
+  if (world.keysHeld) {
+    drawKeyIcon(ctx, x + 30, 229, 26);
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = font(800, 16);
+    ctx.fillText(world.keysHeld > 1 ? `KEYS ×${world.keysHeld}` : 'BRASS KEY', x + 56, 235);
+  } else {
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(700, 14);
+    ctx.textAlign = 'center';
+    ctx.fillText('KEY SLOT', x + 83, 234);
+    ctx.textAlign = 'left';
+  }
+  ctx.fillStyle = COLORS.cream;
+  ctx.font = font(700, 17);
+  ctx.fillText(`Map ${mapLitPercent(world)}% lit`, x + 180, 235);
+  // Objective banner: the next thing worth doing, always visible.
+  roundRect(ctx, x, 254, HUD_BOX.w, 34, 10, 'rgba(201,138,30,0.22)', COLORS.goldDeep);
+  ctx.fillStyle = '#ffe9a8';
+  ctx.font = font(800, 18);
+  ctx.textAlign = 'center';
+  ctx.fillText(`★ ${objectiveOf(world)}`, x + HUD_BOX.w / 2, 277);
+  ctx.textAlign = 'left';
+  // Compass button with its three pips.
+  const b = BUTTONS.compass;
+  const active = world.nowMs < world.compassUntil;
+  roundRect(ctx, b.x, b.y, b.w, b.h, 12, active ? '#2c4a34' : '#1d3828',
+    active ? COLORS.goldBright : 'rgba(140,190,160,0.4)');
+  ctx.strokeStyle = COLORS.goldBright;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.arc(b.x + 30, b.y + b.h / 2, 13, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.goldBright;
+  ctx.beginPath();
+  ctx.moveTo(b.x + 30, b.y + b.h / 2 - 8);
+  ctx.lineTo(b.x + 36, b.y + b.h / 2 + 6);
+  ctx.lineTo(b.x + 24, b.y + b.h / 2 + 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = COLORS.cream;
+  ctx.font = font(800, 19);
+  ctx.fillText('COMPASS  (C)', b.x + 54, b.y + 28);
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.arc(b.x + b.w - 80 + i * 32, b.y + b.h / 2, 9.5, 0, Math.PI * 2);
+    ctx.fillStyle = i < world.compassUses ? '#ffe14d' : 'rgba(255,255,255,0.16)';
+    ctx.fill();
+  }
+  ctx.fillStyle = COLORS.creamDim;
+  ctx.font = font(700, 14);
+  ctx.fillText('MAP — FILLS AS YOU GO', x, 362);
+  drawMinimap(ctx, world);
+  ctx.fillStyle = 'rgba(205,191,164,0.85)';
+  ctx.font = font(600, 13.5);
+  ctx.fillText('★ Golden Gate   ● Wren   ● thorn   ◆ key', x, 568);
+  ctx.fillStyle = COLORS.cream;
+  ctx.font = font(600, 16.5);
+  const hint = world.hint === 'Reach the Golden Gate'
+    ? 'Fireflies +150 · thorns −1 heart, +5s' : world.hint;
+  wrapText(ctx, hint, x, 594, HUD_BOX.w, 21, 1);
+  // Pause / Restart / Mute button row.
+  const smallBtn = (rect, label) => {
+    roundRect(ctx, rect.x, rect.y, rect.w, rect.h, 10, '#1d3828', 'rgba(140,190,160,0.45)');
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(800, 14);
+    ctx.textAlign = 'center';
+    ctx.fillText(label, rect.x + rect.w / 2, rect.y + 25);
+    ctx.textAlign = 'left';
+  };
+  smallBtn(BUTTONS.pause, world.screen === 'paused' ? 'RESUME (P)' : 'PAUSE (P)');
+  smallBtn(BUTTONS.restart, 'RESTART (R)');
+  smallBtn(BUTTONS.mute, isMuted() ? 'UNMUTE (M)' : 'MUTE (M)');
+  ctx.fillStyle = 'rgba(205,191,164,0.75)';
+  ctx.font = font(600, 14);
+  ctx.fillText('WASD move · Click to walk · C compass', x, 676);
+  ctx.fillText('P pause · R restart · M mute', x, 698);
+}
+
+function drawPanel(ctx, world) {
+  const cx = 460;
+  roundRect(ctx, 140, 122, 640, 472, 22, COLORS.panel, COLORS.gold);
+  ctx.textAlign = 'center';
+  const button = (label) => {
+    const b = BUTTONS.panel;
+    roundRect(ctx, b.x, b.y, b.w, b.h, 14, '#c98a1e', COLORS.goldBright);
+    ctx.fillStyle = '#2a1c04';
+    ctx.font = font(800, 24);
+    ctx.fillText(label, cx, b.y + 39);
+  };
+  if (world.screen === 'title') {
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = font(900, 62);
+    ctx.fillText('EMBER LANTERN', cx, 218);
+    ctx.fillStyle = COLORS.cream;
+    ctx.fillText('MAZE', cx, 282);
+    ctx.font = font(600, 21);
+    ctx.fillText('Guide Wren through the Ember Hedge to the Golden Gate.', cx, 330);
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(600, 18);
+    ctx.fillText('3 mazes · brass keys · thorn traps · a map that fills as you go', cx, 362);
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(700, 20);
+    ctx.fillText('WASD / arrows move · Click to walk', cx, 412);
+    ctx.fillText('C compass · P pause · R restart · M mute', cx, 444);
+    button('▶  START THE RUN');
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(600, 17);
+    ctx.fillText('Press Space or click to start', cx, 622);
+  } else if (world.screen === 'paused') {
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(900, 54);
+    ctx.fillText('PAUSED', cx, 300);
+    ctx.font = font(600, 20);
+    ctx.fillText('The lantern waits. Press P or Space to keep walking.', cx, 352);
+    button('▶  RESUME');
+  } else if (world.screen === 'clear') {
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = font(900, 52);
+    ctx.fillText('GATE REACHED', cx, 232);
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(600, 21);
+    ctx.fillText(`Level ${world.levelIndex + 1} cleared — ${LEVELS[world.levelIndex + 1].name} waits ahead.`, cx, 282);
+    statRows(ctx, world, cx);
+    button(`▶  LEVEL ${world.levelIndex + 2}`);
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(600, 17);
+    ctx.fillText('Press Space to continue', cx, 622);
+  } else if (world.screen === 'win') {
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = font(900, 58);
+    ctx.fillText('THE GATE OPENS', cx, 222);
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(600, 21);
+    ctx.fillText('Wren crosses the Ember Hedge. Run complete!', cx, 266);
+    statRows(ctx, world, cx, true);
+    if (world.best) {
+      ctx.fillStyle = COLORS.creamDim;
+      ctx.font = font(600, 17);
+      ctx.fillText(`Best run this session: ${formatTime(world.best.timeMs)} · ${world.best.moves} moves · ${world.best.fireflies} fireflies`, cx, 498);
+    }
+    button('NEW MAZE');
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(600, 17);
+    ctx.fillText('Press Space for a new maze', cx, 622);
+  } else if (world.screen === 'over') {
+    ctx.fillStyle = '#ff8fa3';
+    ctx.font = font(900, 54);
+    ctx.fillText('THE THORNS WIN', cx, 252);
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(600, 21);
+    ctx.fillText('Wren retreats to the hedge edge, hearts refilled.', cx, 304);
+    ctx.fillText('The clock keeps running — try the level again.', cx, 338);
+    statRows(ctx, world, cx, false, 392);
+    button('▶  TRY AGAIN');
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.font = font(600, 17);
+    ctx.fillText('Press Space to retry the level', cx, 622);
+  }
+}
+
+function statRows(ctx, world, cx, final = false, startY = 330) {
+  const rows = [
+    [final ? 'Total time' : 'Time so far', formatTime(world.timeMs)],
+    [final ? 'Total moves' : 'Moves so far', String(world.moves)],
+    ['Fireflies', `${world.bankedFireflies + world.levelFireflies} / ${TOTAL_FIREFLIES}`],
+    ['Hearts left', '♥'.repeat(Math.max(0, world.hearts)) || '—'],
+  ];
+  ctx.font = font(600, 21);
+  rows.forEach(([label, value], i) => {
+    const y = startY + i * 40;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = COLORS.creamDim;
+    ctx.fillText(label, cx - 190, y);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = COLORS.cream;
+    ctx.font = font(800, 23);
+    ctx.fillText(value, cx + 190, y);
+    ctx.font = font(600, 21);
+  });
+  ctx.textAlign = 'center';
+}
+
+export function cellCenterPx(world, cell) {
+  const o = mazeOrigin(LEVELS[world.levelIndex]);
+  return { x: o.x + (cell.x + 0.5) * o.cell, y: o.y + (cell.y + 0.5) * o.cell, cell: o.cell };
+}
+
+export function drawGame(ctx, world, juice, hoverPath = []) {
+  ctx.fillStyle = COLORS.backdrop;
+  ctx.fillRect(0, 0, VIEW.w, VIEW.h);
+  const o = mazeOrigin(LEVELS[world.levelIndex]);
+  const shake = shakeOffset(juice);
+  ctx.save();
+  ctx.translate(MAZE_BOX.x + MAZE_BOX.w / 2 + shake.x, MAZE_BOX.y + MAZE_BOX.h / 2 + shake.y);
+  ctx.scale(juice.zoom, juice.zoom);
+  ctx.translate(-(MAZE_BOX.x + MAZE_BOX.w / 2), -(MAZE_BOX.y + MAZE_BOX.h / 2));
+  roundRect(ctx, MAZE_BOX.x - 6, MAZE_BOX.y - 6, MAZE_BOX.w + 12, MAZE_BOX.h + 12, 16, '#0a1a12', 'rgba(120,190,150,0.35)');
+  drawFloor(ctx, world, o);
+  drawDeadEndTelegraph(ctx, world, o, world.nowMs);
+  if (hoverPath.length) {
+    ctx.fillStyle = 'rgba(255,225,120,0.75)';
+    for (const c of hoverPath) {
+      ctx.beginPath();
+      ctx.arc(o.x + (c.x + 0.5) * o.cell, o.y + (c.y + 0.5) * o.cell, Math.max(3, o.cell * 0.09), 0, Math.PI * 2);
+      ctx.fill();
     }
   }
-  drawWren(ctx, world, geo, juice);
-
-  // Dusk vignette: edges fall dark, the lantern keeps the middle readable.
-  const centre = cellCenter(geo, world.renderPos.x, world.renderPos.y);
-  const dusk = ctx.createRadialGradient(centre.x, centre.y, geo.cell * 2.4, centre.x, centre.y, 640);
-  dusk.addColorStop(0, 'rgba(4,8,10,0)');
-  dusk.addColorStop(1, 'rgba(4,8,10,0.42)');
-  ctx.fillStyle = dusk;
-  ctx.fillRect(MAZE_BOX.x - 10, MAZE_BOX.y - 10, MAZE_BOX.w + 20, MAZE_BOX.h + 20);
+  drawHedge(ctx, world, o);
+  drawGate(ctx, world, o, world.nowMs); // after hedge: arch never buried
+  drawItems(ctx, world, o, world.nowMs, juice);
+  drawLabels(ctx, world, o);
+  drawWren(ctx, world, o, world.nowMs, juice);
+  drawCompassArrow(ctx, world, o, world.nowMs);
+  // Dusk vignette: edges fall away, the lantern-lit centre holds.
+  const vg = ctx.createRadialGradient(460, 360, 300, 460, 360, 760);
+  vg.addColorStop(0, 'rgba(6,18,12,0)');
+  vg.addColorStop(1, 'rgba(6,18,12,0.34)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(MAZE_BOX.x - 6, MAZE_BOX.y - 6, MAZE_BOX.w + 12, MAZE_BOX.h + 12);
   ctx.restore();
-
-  drawHud(ctx, world, juice, ui);
-  juice.draw(ctx);
-  drawScreens(ctx, world);
-
-  if (juice.redFlash > 0 || world.screen === 'over') {
-    const alpha = Math.max(juice.redFlash * 0.4, world.screen === 'over' ? 0.3 : 0);
-    const vignette = ctx.createRadialGradient(640, 360, 300, 640, 360, 780);
-    vignette.addColorStop(0, 'rgba(120,10,20,0)');
-    vignette.addColorStop(1, `rgba(120,10,20,${alpha})`);
-    ctx.fillStyle = vignette;
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  if (juice.flashGold > 0) {
+    ctx.fillStyle = `rgba(255,205,90,${juice.flashGold * 0.16})`;
+    ctx.fillRect(0, 0, VIEW.w, VIEW.h);
   }
-  if (juice.goldFlash > 0) {
-    ctx.fillStyle = `rgba(255,201,77,${juice.goldFlash * 0.13})`;
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  if (juice.flashRed > 0 || world.screen === 'over') {
+    const a = Math.max(juice.flashRed * 0.22, world.screen === 'over' ? 0.16 : 0);
+    const g = ctx.createRadialGradient(460, 360, 240, 460, 360, 720);
+    g.addColorStop(0, 'rgba(160,20,40,0)');
+    g.addColorStop(1, `rgba(160,20,40,${a})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, VIEW.w, VIEW.h);
   }
+  drawHud(ctx, world, juice);
+  if (world.screen !== 'play') drawPanel(ctx, world);
 }

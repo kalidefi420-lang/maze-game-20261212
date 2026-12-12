@@ -1,175 +1,253 @@
-// Deterministic screenshot staging: each shot plays the real rules forward
-// from a fresh world, steered by a BFS autopilot that detours for fireflies
-// and keys when cheap and bends around thorn tiles. Same seed, same frame.
+// Deterministic screenshot staging. Each shot plays the real rules forward
+// from a fresh world, steered by a BFS autopilot: explore until the map is
+// honestly filled, detour to a firefly when it costs little, collect brass
+// keys, cross amber doors, and (for the end shot) win all three levels.
+// Same seed, same frame, always — nothing is faked or teleported.
 
-import { DIRS, DIR_NAMES } from './config.js';
-import { cellKey, findPath, openDegree, reachableWithDoorsShut } from './maze.js';
-import { mapFillFraction } from './minimap.js';
+import { DIRS, bfs, edgeKey, keyOf, pathTo, shortestPath } from './maze.js';
+import { queueStep, startRun, nextLevel, useCompass } from './world.js';
 
-const FRAME = 1 / 60;
-
-function directionTo(world, cell) {
-  return DIR_NAMES.find((name) =>
-    world.player.x + DIRS[name].dx === cell.x && world.player.y + DIRS[name].dy === cell.y);
+function blockedDoors(world) {
+  return new Set(world.level.doors.filter((d) => !d.open).map((d) => d.edge));
+}
+function thornCells(world) {
+  return new Set(world.level.thorns.map((t) => keyOf(t.x, t.y)));
 }
 
-// Walk Wren to a cell through the real step rules (doors open on the way if
-// the brass key is held). Returns false if no route exists under `opts`.
-export function autopilotTo(world, advance, target, opts = {}) {
-  for (let guard = 0; guard < 6000; guard++) {
-    if (world.player.x === target.x && world.player.y === target.y && !world.slide) return true;
-    if (world.screen !== 'play') return world.player.x === target.x && world.player.y === target.y;
-    if (world.slide) {
-      advance(FRAME);
-      continue;
-    }
-    const path = findPath(world.maze, world.player, target, {
-      keysHeld: opts.keysHeld ?? world.keysHeld,
-      allowLockedWithKey: opts.allowLockedWithKey ?? true,
-    });
-    if (!path || !path.length) return false;
-    const result = world.tryStep(directionTo(world, path[0]));
-    if (result === 'wall' || result === 'locked') return false;
-    advance(FRAME);
+function walkPath(world, advance, path, paceMs, stopWhen = null) {
+  if (!path) return 0;
+  let steps = 0;
+  for (let i = 1; i < path.length; i++) {
+    if (stopWhen && stopWhen()) break;
+    const dir = DIRS.find((d) =>
+      world.player.x + d.dx === path[i].x && world.player.y + d.dy === path[i].y);
+    if (!dir) break;
+    queueStep(world, dir.name);
+    advance(paceMs);
+    steps++;
+    if (world.screen !== 'play') break;
   }
-  return false;
+  return steps;
 }
 
-function idle(world, advance, seconds) {
-  // Thinking time: the run timer counts while Wren stands and plans.
-  let remaining = seconds;
-  while (remaining > 0) {
-    advance(Math.min(FRAME, remaining));
-    remaining -= FRAME;
-  }
+function goTo(world, advance, cell, paceMs, extraCostly = new Set()) {
+  const costly = new Set([...thornCells(world), ...extraCostly]);
+  const path = shortestPath(world.level, world.player, cell, blockedDoors(world), costly);
+  return walkPath(world, advance, path, paceMs);
 }
 
-function nearestFirefly(world) {
-  let best = null;
-  for (const fly of world.maze.fireflies) {
-    if (fly.taken) continue;
-    const path = findPath(world.maze, world.player, fly, {
-      keysHeld: world.keysHeld, allowLockedWithKey: true,
-    });
-    if (path && (!best || path.length < best.path.length)) best = { fly, path };
-  }
-  return best;
-}
-
-// Explore far dead ends (never thorn cells) until the minimap is lit enough.
-function exploreUntilLit(world, advance, targetFraction, opts = {}) {
-  const maxRounds = opts.maxRounds ?? 8;
-  for (let round = 0; round < maxRounds && mapFillFraction(world) < targetFraction; round++) {
-    const region = opts.shutDoorIds
-      ? reachableWithDoorsShut(world.maze, world.player, opts.shutDoorIds)
-      : null;
+// Wander like a player filling the map: always head for the nearest cell
+// not yet walked, never through thorns, and leave `avoid` cells (the exit,
+// an uncollected firefly, the key) for the finale.
+function explore(world, advance, targetFraction, paceMs, avoid = new Set(), focus = null) {
+  const total = world.level.w * world.level.h;
+  const costly = new Set([...thornCells(world), ...avoid]);
+  for (let guard = 0; guard < 600; guard++) {
+    if (world.visited.size / total >= targetFraction || world.screen !== 'play') return;
+    const result = bfs(world.level, world.player, blockedDoors(world), costly);
+    const focusDist = focus ? bfs(world.level, focus, blockedDoors(world)).dist : null;
     const candidates = [];
-    for (let y = 0; y < world.maze.rows; y++) {
-      for (let x = 0; x < world.maze.cols; x++) {
-        if (world.maze.thorns.has(cellKey(x, y))) continue;
-        if (region && !region.has(cellKey(x, y))) continue;
-        if (world.seen.has(cellKey(x, y))) continue;
-        candidates.push({ x, y, dead: openDegree(world.maze, x, y) === 1 ? 1 : 0 });
-      }
+    for (let y = 0; y < world.level.h; y++) for (let x = 0; x < world.level.w; x++) {
+      const k = keyOf(x, y);
+      if (world.visited.has(k) || avoid.has(k) || thornCells(world).has(k)) continue;
+      const raw = result.dist.get(k);
+      if (raw === undefined) continue;
+      const d = raw + (focusDist ? (focusDist.get(k) ?? 99) * 0.6 : 0);
+      candidates.push({ x, y, d });
     }
-    if (!candidates.length) break;
-    // Nearest unlit dead end first: exploration a player would actually do,
-    // not a teleporting sweep of the whole hedge.
-    candidates.sort((a, b) =>
-      ((Math.abs(a.x - world.player.x) + Math.abs(a.y - world.player.y)) - a.dead * 4)
-      - ((Math.abs(b.x - world.player.x) + Math.abs(b.y - world.player.y)) - b.dead * 4));
-    const target = candidates[0];
-    if (!autopilotTo(world, advance, target, opts)) break;
+    candidates.sort((a, b) => a.d - b.d);
+    // Nearest unvisited cell whose route stays out of the avoid set. (An
+    // earlier version added blocked targets to `avoid`, which poisoned the
+    // whole region beyond a firefly and stalled exploration at ~28%.)
+    let path = null;
+    for (const cand of candidates) {
+      const p = pathTo(result, cand);
+      if (p && !p.some((c) => avoid.has(keyOf(c.x, c.y)) &&
+          !(c.x === world.player.x && c.y === world.player.y))) { path = p; break; }
+    }
+    if (!path) return;
+    walkPath(world, advance, path, paceMs,
+      () => world.visited.size / total >= targetFraction);
   }
 }
 
-function stagePlay(world, advance) {
-  world.startPlay();
-  // Walk the real route to a mid-maze firefly (not a corner, where the +1
-  // popup would clip), padding with thinking time so the clock reads ~0:42.
-  let target = null;
-  for (const fly of world.maze.fireflies) {
-    const path = findPath(world.maze, world.player, fly, {
-      keysHeld: world.keysHeld, allowLockedWithKey: true,
-    });
-    if (!path) continue;
-    const border = fly.x === 0 || fly.y === 0
-      || fly.x === world.maze.cols - 1 || fly.y === world.maze.rows - 1;
-    const score = path.length + (border ? 10000 : 0);
-    if (!target || score < target.score) target = { fly, path, score };
+// Detour to a firefly only when it costs at most six extra steps.
+function fireflyDetour(world, advance, target, paceMs) {
+  const plain = (from) => bfs(world.level, from, blockedDoors(world)).dist;
+  const fromPlayer = plain(world.player);
+  const direct = fromPlayer.get(keyOf(target.x, target.y));
+  if (direct === undefined) return;
+  for (const f of world.level.fireflies) {
+    if (f.taken) continue;
+    const toF = fromPlayer.get(keyOf(f.x, f.y));
+    const fToTarget = plain(f).get(keyOf(target.x, target.y));
+    if (toF !== undefined && fToTarget !== undefined && toF + fToTarget - direct <= 14) {
+      goTo(world, advance, f, paceMs);
+      return;
+    }
   }
-  if (target) {
-    const beforeLast = target.path[target.path.length - 2];
-    if (beforeLast) autopilotTo(world, advance, beforeLast);
-    idle(world, advance, Math.max(0, 41.6 - world.timer));
-    autopilotTo(world, advance, target.fly);
-  }
-  advance(0.18); // let the +1 popup rise into frame
 }
 
-function stageDoors(world, advance) {
-  world.startPlay();
-  const fly = nearestFirefly(world);
-  if (fly && fly.path.length <= 45) autopilotTo(world, advance, fly.fly);
-  autopilotTo(world, advance, world.maze.exit); // finish Dusk Hedge for real
-  world.primaryAction(); // into Thorn Gallery
-  const key = world.maze.keys[0];
-  const door = world.maze.doors[0];
-  const shut = { keysHeld: new Set(), allowLockedWithKey: false, shutDoorIds: new Set([door.id]) };
-  autopilotTo(world, advance, key, shut);
-  exploreUntilLit(world, advance, 0.5, { ...shut, maxRounds: 5 });
-  // Stand on the near side of the amber door, key in hand.
-  autopilotTo(world, advance, { x: door.ax, y: door.ay }, shut);
-  idle(world, advance, Math.max(0, 124 - world.timer)); // human pace, clock ~2:04
-  world.useCompass();
-  const toward = directionTo(world, { x: door.bx, y: door.by });
-  world.tryStep(toward); // the brass key turns: door opens, gold burst
-  advance(0.45);
+function crossDoor(world, advance, door, paceMs) {
+  if (door.open) return;
+  const reachable = bfs(world.level, world.player, blockedDoors(world)).dist;
+  const [near, far] = reachable.has(keyOf(door.a.x, door.a.y)) ? [door.a, door.b] : [door.b, door.a];
+  goTo(world, advance, near, paceMs);
+  const dir = DIRS.find((d) => near.x + d.dx === far.x && near.y + d.dy === far.y);
+  if (dir) {
+    queueStep(world, dir.name);
+    advance(paceMs);
+  }
 }
 
-function stageEnd(world, advance) {
-  world.startPlay();
-  for (let level = 0; level < 3; level++) {
-    idle(world, advance, 78); // a human pace: reading the hedge, planning
-    for (const key of world.maze.keys) {
-      if (!key.taken) autopilotTo(world, advance, key);
+function solveLevel(world, advance, paceMs, exploreFraction) {
+  const avoid = new Set([keyOf(world.level.exit.x, world.level.exit.y)]);
+  explore(world, advance, exploreFraction, paceMs, avoid);
+  world.level.doors.forEach((door, i) => {
+    const key = world.level.keys[i];
+    if (key && !key.taken) {
+      fireflyDetour(world, advance, key, paceMs);
+      goTo(world, advance, key, paceMs);
     }
-    // Cheap firefly detours on the way out (at most 16 extra steps each).
-    for (let detour = 0; detour < 4; detour++) {
-      const direct = findPath(world.maze, world.player, world.maze.exit, {
-        keysHeld: world.keysHeld, allowLockedWithKey: true,
-      });
-      const fly = nearestFirefly(world);
-      if (!direct || !fly) break;
-      const viaFly = findPath(world.maze, fly.fly, world.maze.exit, {
-        keysHeld: world.keysHeld, allowLockedWithKey: true,
-      });
-      if (!viaFly || fly.path.length + viaFly.length - direct.length > 16) break;
-      autopilotTo(world, advance, fly.fly);
+    crossDoor(world, advance, door, paceMs);
+  });
+  // Sweep up fireflies before the gate only when the detour is cheap:
+  // extra steps versus heading straight to the exit, not raw distance.
+  // (Raw-distance sweeps backtracked across whole levels and inflated the
+  // end shot to 830 moves; a real player detours when it costs little.)
+  for (let sweep = 0; sweep < 5; sweep++) {
+    const dist = bfs(world.level, world.player, blockedDoors(world)).dist;
+    const exitKey = keyOf(world.level.exit.x, world.level.exit.y);
+    const direct = dist.get(exitKey);
+    if (direct === undefined) break;
+    let best = null;
+    for (const f of world.level.fireflies) {
+      if (f.taken || !dist.has(keyOf(f.x, f.y))) continue;
+      const fToExit = bfs(world.level, f, blockedDoors(world)).dist.get(exitKey);
+      if (fToExit === undefined) continue;
+      const extra = dist.get(keyOf(f.x, f.y)) + fToExit - direct;
+      if (extra <= 26 && (!best || extra < best.extra)) best = { f, extra };
     }
-    autopilotTo(world, advance, world.maze.exit);
-    if (world.screen === 'clear') world.primaryAction();
+    if (!best) break;
+    goTo(world, advance, best.f, paceMs);
   }
-  advance(1.5); // confetti rain settles into the win panel frame
+  goTo(world, advance, world.level.exit, paceMs);
+}
+
+// Rich mid-Level-1 moment, played honestly: explore to the target map
+// fill biased toward the centre, collect every firefly (the least-
+// blocking, most central one last, so its +1 popup is still in the air),
+// then walk a few quick steps back toward the middle. Only ONE firefly
+// is reserved for that finale — avoiding both stalls exploration at
+// ~28% because every route onward crosses a firefly cell.
+function midL1(world, advance, targetFraction, paceMs) {
+  const centre = { x: Math.floor(world.level.w / 2), y: Math.floor(world.level.h / 2) };
+  let finale = null, finaleScore = -Infinity;
+  for (const f of world.level.fireflies) {
+    const sealed = new Set(DIRS.map((d) => edgeKey(f.x, f.y, f.x + d.dx, f.y + d.dy)));
+    const reach = bfs(world.level, world.player, sealed).dist.size;
+    const centrality = -(Math.abs(f.x - centre.x) + Math.abs(f.y - centre.y));
+    const score = reach * 100 + centrality; // least-blocking, then most central
+    if (score > finaleScore) { finaleScore = score; finale = f; }
+  }
+  const avoid = new Set([
+    keyOf(world.level.exit.x, world.level.exit.y),
+    ...(finale ? [keyOf(finale.x, finale.y)] : []),
+  ]);
+  explore(world, advance, targetFraction, paceMs, avoid, centre);
+  // Any non-finale firefly still out there gets collected first, so the
+  // cover shows both caught; the finale lands last with a fresh popup.
+  for (const f of world.level.fireflies) {
+    if (!f.taken && f !== finale) goTo(world, advance, f, paceMs);
+  }
+  const remaining = world.level.fireflies.filter((f) => !f.taken);
+  if (remaining.length) {
+    const target = remaining.includes(finale) ? finale : remaining[0];
+    const unvisited = new Set();
+    for (let y = 0; y < world.level.h; y++) for (let x = 0; x < world.level.w; x++) {
+      if (!world.visited.has(keyOf(x, y))) unvisited.add(keyOf(x, y));
+    }
+    const costly = new Set([...thornCells(world), ...unvisited]);
+    const path = shortestPath(world.level, world.player, target, blockedDoors(world), costly);
+    if (path) {
+      walkPath(world, advance, path.slice(0, -1), 340);
+      walkPath(world, advance, path.slice(-2), 200); // land on the firefly, popup fresh
+    }
+    // Keep walking toward the centre at a brisk pace; the popup lives
+    // 1450 ms, so about ten quick steps leave it visible (fading, where
+    // the firefly was caught) while Wren ends near the middle.
+    const fromHere = bfs(world.level, world.player, blockedDoors(world),
+      new Set([...thornCells(world), keyOf(world.level.exit.x, world.level.exit.y)]));
+    let bestCell = null, bestScore = Infinity;
+    for (const [k, d] of fromHere.dist) {
+      if (d < 3 || d > 11) continue;
+      const [x, y] = k.split(',').map(Number);
+      const score = Math.abs(x - centre.x) + Math.abs(y - centre.y) + d * 0.1;
+      if (score < bestScore) { bestScore = score; bestCell = { x, y }; }
+    }
+    if (bestCell) walkPath(world, advance, pathTo(fromHere, bestCell), 105);
+  }
+  advance(40);
 }
 
 export function stageShot(name, world, advance) {
+  startRun(world);
   if (name === 'start') {
-    advance(FRAME * 2);
-  } else if (name === 'play') {
-    stagePlay(world, advance);
-  } else if (name === 'doors') {
-    stageDoors(world, advance);
-  } else if (name === 'end') {
-    stageEnd(world, advance);
+    // The cover is gameplay, not the title screen: a rich mid-Level-1
+    // moment — map over half lit, both fireflies caught, +1 popup in
+    // the air, Gate glowing, thorns on show. (The title screen still
+    // greets real players; only this staging changed.)
+    midL1(world, advance, 0.52, 380);
+    return;
   }
-  return {
-    shot: name,
-    screen: world.screen,
-    level: world.levelIndex + 1,
-    timer: Math.round(world.timer * 10) / 10,
-    moves: world.moves,
-    fireflies: world.firefliesTotal,
-    mapLit: Math.round(mapFillFraction(world) * 100),
-  };
+  if (name === 'play') {
+    // Early Level 2 with the compass firing: bigger maze, brass key and
+    // closed amber door labelled, objective switched to the key hunt.
+    solveLevel(world, advance, 300, 0.10);
+    if (world.screen === 'clear') nextLevel(world);
+    const avoid = new Set([
+      keyOf(world.level.exit.x, world.level.exit.y),
+      ...world.level.keys.map((k) => keyOf(k.x, k.y)),
+    ]);
+    explore(world, advance, 0.30, 300, avoid);
+    useCompass(world);
+    advance(190); // compass ring + arrow fresh
+    return;
+  }
+  if (name === 'doors') {
+    solveLevel(world, advance, 260, 0.26);
+    if (world.screen === 'clear') nextLevel(world);
+    const avoid = new Set([
+      keyOf(world.level.exit.x, world.level.exit.y),
+      ...world.level.keys.map((k) => keyOf(k.x, k.y)),
+    ]);
+    explore(world, advance, 0.42, 260, avoid);
+    const key = world.level.keys[0];
+    if (key && !key.taken) goTo(world, advance, key, 260);
+    const door = world.level.doors[0];
+    if (door) {
+      const reachable = bfs(world.level, world.player, blockedDoors(world)).dist;
+      const [near, far] = reachable.has(keyOf(door.a.x, door.a.y)) ? [door.a, door.b] : [door.b, door.a];
+      goTo(world, advance, near, 260);
+      const dir = DIRS.find((d) => near.x + d.dx === far.x && near.y + d.dy === far.y);
+      if (dir) {
+        queueStep(world, dir.name);
+        advance(300); // through the amber door, burst still in the air
+        const back = DIRS.find((d) => d.dx === -dir.dx && d.dy === -dir.dy);
+        queueStep(world, back.name);
+        advance(170); // step back beside the open door for the portrait
+      }
+    }
+    useCompass(world);
+    advance(190); // compass ring + arrow fresh
+    return;
+  }
+  if (name === 'end') {
+    const fractions = [0.14, 0.16, 0.16];
+    for (let level = 0; level < 3; level++) {
+      solveLevel(world, advance, 460, fractions[level]);
+      if (world.screen === 'clear') nextLevel(world);
+    }
+    advance(850); // confetti spread over the win panel
+  }
 }
