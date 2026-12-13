@@ -1,205 +1,94 @@
-// Boot, the one loop, screens wiring and the deterministic test hooks.
-// Fixed 1/60 s simulation steps however fast or slow the display runs;
-// leaving the tab pauses a running game. ?seed=N fixes the mazes and
-// ?shot=start|play|doors|end stages a screenshot scene through real rules.
-
-import { BUTTONS, LEVELS, VIEW, mazeOrigin } from './config.js';
-import {
-  createWorld, startRun, nextLevel, retryLevel, queueStep, walkTo,
-  useCompass, updateWorld, stateSummary,
-} from './world.js';
-import { shortestPath, keyOf } from './maze.js';
+// Boot, letterboxed canvas, the frame loop, and the deterministic test
+// hooks: render_game_to_text, advanceTime(ms), __shotReady. With ?shot=
+// the autopilot stages a real moment and the clock freezes on it.
+import { createGame, tick, mapPct, startRun, step, useTool, continueGarden, loadGarden } from './world.js';
+import { draw, VW, VH, mazeGeom } from './render.js';
 import { attachInput } from './input.js';
-import { wakeAudio, toggleMute, isMuted, sfx } from './audio.js';
-import { createJuice, burst, confetti, popup, updateJuice, drawJuice } from './particles.js';
-import { drawGame, cellCenterPx } from './render.js';
 import { stageShot } from './shots.js';
+import { generateGarden, validateGarden } from './maze.js';
+import { GARDENS } from './config.js';
 
+const params = new URLSearchParams(location.search);
+const seed = Number.parseInt(params.get('seed') || '7', 10) || 7;
+const shot = params.get('shot');
+const state = createGame(seed);
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const params = new URLSearchParams(location.search);
-const seedParam = params.get('seed');
-const seed = seedParam !== null ? Number(seedParam) >>> 0 : Math.floor(Math.random() * 1e9);
-const world = createWorld(seed);
-const juice = createJuice();
-let hoverPath = [];
+const status = document.getElementById('status');
 
-function drainEvents() {
-  for (const e of world.events.splice(0)) {
-    const at = e.x !== undefined ? cellCenterPx(world, e) : null;
-    switch (e.type) {
-      case 'step':
-        juice.squashUntil = juice.nowMs + 150;
-        burst(juice, at.x, at.y + at.cell * 0.34, { count: 3, color: 'rgba(230,205,160,0.8)', speed: 42, life: 340, size: 2.4, gravity: -30 });
-        sfx.step();
-        break;
-      case 'bump': juice.trauma = Math.min(1, juice.trauma + 0.08); sfx.bump(); break;
-      case 'firefly':
-        burst(juice, at.x, at.y, { count: 12, color: '#ffd76a' });
-        popup(juice, at.x, at.y - at.cell * 0.4, '+1');
-        juice.flashGold = 0.55;
-        sfx.firefly();
-        break;
-      case 'key':
-        burst(juice, at.x, at.y, { count: 14, color: '#ffe14d' });
-        popup(juice, at.x, at.y - at.cell * 0.4, 'KEY', '#ffe14d');
-        sfx.key();
-        break;
-      case 'thorn':
-        juice.trauma = Math.min(1, juice.trauma + 0.55);
-        juice.flashRed = 1;
-        juice.heartPopUntil = juice.nowMs + 420;
-        burst(juice, at.x, at.y, { count: 12, color: '#f2607e', speed: 110 });
-        popup(juice, at.x, at.y - at.cell * 0.4, '+5s', '#ff8fa3');
-        sfx.thorn();
-        break;
-      case 'locked':
-        juice.doorRattle = { door: e.door, until: juice.nowMs + 320 };
-        juice.trauma = Math.min(1, juice.trauma + 0.14);
-        sfx.locked();
-        break;
-      case 'door':
-        burst(juice, at.x, at.y, { count: 20, color: '#ffd76a', speed: 160 });
-        popup(juice, at.x, at.y - at.cell * 0.4, 'OPEN', '#ffe14d');
-        juice.zoomUntil = juice.nowMs + 130;
-        juice.flashGold = 0.6;
-        sfx.door();
-        break;
-      case 'compass':
-        juice.rings.push({ x: at.x, y: at.y, radius: at.cell * 2.6, age: 0, life: 720 });
-        sfx.compass();
-        break;
-      case 'clear':
-        confetti(juice, VIEW.w);
-        juice.flashGold = 0.8;
-        sfx.clear();
-        break;
-      case 'win':
-        confetti(juice, VIEW.w);
-        juice.flashGold = 1;
-        sfx.win();
-        break;
-      case 'over':
-        juice.flashRed = 1;
-        juice.trauma = Math.min(1, juice.trauma + 0.4);
-        sfx.over();
-        break;
-      default: break;
-    }
-  }
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function viewTransform() {
+  const scale = Math.min(canvas.width / VW, canvas.height / VH);
+  return { scale, ox: (canvas.width - VW * scale) / 2, oy: (canvas.height - VH * scale) / 2 };
+}
+function toLogical(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const px = (ev.clientX - rect.left) * (canvas.width / rect.width);
+  const py = (ev.clientY - rect.top) * (canvas.height / rect.height);
+  const v = viewTransform();
+  return { x: (px - v.ox) / v.scale, y: (py - v.oy) / v.scale };
 }
 
-const STEP_MS = 1000 / 60;
-let input = null;
-function stepSim() {
-  if (input && world.screen === 'play' && !world.slide && !world.queue.length && !world.autoPath.length) {
-    const held = input.heldDirection();
-    if (held) queueStep(world, held);
-  }
-  updateWorld(world, STEP_MS);
-  drainEvents();
-  updateJuice(juice, STEP_MS);
-}
-function advance(ms) {
-  const steps = Math.max(0, Math.round(ms / STEP_MS));
-  for (let i = 0; i < steps; i++) stepSim();
-}
-function draw() {
-  drawGame(ctx, world, juice, hoverPath);
-  drawJuice(ctx, juice);
+function render() {
+  const v = viewTransform();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = state.cfg.palette.bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(v.scale, 0, 0, v.scale, v.ox, v.oy);
+  draw(state, ctx);
+  status.textContent = state.banner;
 }
 
-function primaryAction() {
-  if (world.screen === 'title') startRun(world);
-  else if (world.screen === 'clear') nextLevel(world);
-  else if (world.screen === 'win') startRun(world, ((world.seed * 1103515245 + 12345) >>> 0) || 7);
-  else if (world.screen === 'over') retryLevel(world);
-  else if (world.screen === 'paused') world.screen = 'play';
-}
+attachInput(canvas, state, toLogical);
 
-const inRect = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
-function cellAt(p) {
-  const o = mazeOrigin(LEVELS[world.levelIndex]);
-  const x = Math.floor((p.x - o.x) / o.cell);
-  const y = Math.floor((p.y - o.y) / o.cell);
-  if (x < 0 || y < 0 || x >= world.level.w || y >= world.level.h) return null;
-  return { x, y };
-}
-
-input = attachInput(canvas, {
-  key(code, dir) {
-    wakeAudio();
-    if (dir) { queueStep(world, dir); return; }
-    if (code === 'Space' || code === 'Enter') primaryAction();
-    else if (code === 'KeyC') useCompass(world);
-    else if (code === 'KeyM') toggleMute();
-    else if (code === 'KeyR' && (world.screen === 'play' || world.screen === 'paused')) startRun(world);
-    else if (code === 'KeyP' || code === 'Escape') {
-      if (world.screen === 'play') world.screen = 'paused';
-      else if (world.screen === 'paused') world.screen = 'play';
-    }
-  },
-  click(p) {
-    wakeAudio();
-    if (inRect(p, BUTTONS.mute)) { toggleMute(); return; }
-    if (inRect(p, BUTTONS.pause) && (world.screen === 'play' || world.screen === 'paused')) {
-      world.screen = world.screen === 'play' ? 'paused' : 'play';
-      return;
-    }
-    if (inRect(p, BUTTONS.restart) && world.screen !== 'title') { startRun(world); return; }
-    if (world.screen === 'play' && inRect(p, BUTTONS.compass)) { useCompass(world); return; }
-    if (world.screen !== 'play') {
-      if (world.screen === 'title' || inRect(p, BUTTONS.panel)) primaryAction();
-      return;
-    }
-    const cell = cellAt(p);
-    if (!cell) return;
-    const dx = cell.x - world.player.x, dy = cell.y - world.player.y;
-    if (Math.abs(dx) + Math.abs(dy) === 1) {
-      queueStep(world, dx === 1 ? 'right' : dx === -1 ? 'left' : dy === 1 ? 'down' : 'up');
-    } else if (world.visited.has(keyOf(cell.x, cell.y))) {
-      walkTo(world, cell);
-    }
-  },
-  hover(p) {
-    hoverPath = [];
-    if (world.screen !== 'play') return;
-    const cell = cellAt(p);
-    if (!cell || !world.visited.has(keyOf(cell.x, cell.y))) return;
-    const blocked = new Set(world.level.doors.filter((d) => !d.open).map((d) => d.edge));
-    const thorns = new Set(world.level.thorns.map((t) => keyOf(t.x, t.y)));
-    const path = shortestPath(world.level, world.player, cell, blocked, thorns);
-    if (path) hoverPath = path.slice(1);
-  },
+window.render_game_to_text = () => JSON.stringify({
+  mode: state.mode, seed: state.seed, garden: state.garden + 1, gardenName: state.cfg.name,
+  player: { x: state.player.x, y: state.player.y },
+  warden: state.warden ? { x: state.warden.x, y: state.warden.y, mode: state.warden.mode, dist: state.warden.dist } : null,
+  hearts: state.hearts, score: state.score, fireflies: state.firefliesTotal,
+  chain: state.chain.n, keysHeld: state.keysHeld, tools: state.tools,
+  moves: state.gardenMoves, par: state.maze.parMoves, time: Math.round(state.gardenTime),
+  totalMoves: state.totalMoves, totalTime: Math.round(state.totalTime),
+  map: mapPct(state), banner: state.banner, lastEvent: state.lastEvent, grade: state.grade,
 });
 
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && world.screen === 'play') world.screen = 'paused';
-});
+// Deterministic stepping for tests: fixed 60Hz slices, no wall clock.
+window.advanceTime = (ms) => {
+  const steps = Math.max(1, Math.round(ms / (1000 / 60)));
+  for (let i = 0; i < steps; i++) tick(state, 1 / 60);
+  render();
+};
 
-// Deterministic hooks for headless playtests and screenshot capture.
-window.render_game_to_text = () => JSON.stringify({ ...stateSummary(world), seed: world.seed, muted: isMuted() });
-window.advanceTime = (ms) => { advance(ms); draw(); };
-window.__game = { world, juice, advance, primaryAction };
-window.__shotReady = false;
+// Handles for the headless playtest; the game itself never reads these.
+window.__ember = {
+  state, startRun: () => startRun(state), step: (d) => step(state, d),
+  useTool: (t) => useTool(state, t), continueGarden: () => continueGarden(state),
+  loadGarden: (i) => { loadGarden(state, i); state.mode = 'play'; },
+  generateGarden, validateGarden, GARDENS, stageShot: (name) => stageShot(state, name), mazeGeom: () => mazeGeom(state),
+  render,
+};
 
-const shot = params.get('shot');
 if (shot) {
-  stageShot(shot, world, advance);
-  draw();
-  draw(); // paint twice so the capture never catches a half-drawn frame
+  state.shotMode = true;
+  window.__shotInfo = stageShot(state, shot);
+  render();
   window.__shotReady = true;
 } else {
+  window.__shotReady = false;
+  render();
   let last = performance.now();
-  let accumulator = 0;
   const frame = (now) => {
-    accumulator += Math.min(250, now - last);
+    const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    while (accumulator >= STEP_MS) {
-      stepSim();
-      accumulator -= STEP_MS;
-    }
-    draw();
+    tick(state, dt);
+    render();
     requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);

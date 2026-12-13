@@ -1,253 +1,319 @@
-// Maze growing and solving. A perfect maze (recursive backtracker) plus a
-// few loop openings on the deeper levels, amber doors planted on the true
-// route so the Golden Gate really lies behind them, brass keys on the near
-// side, thorns in dead ends, fireflies worth a detour. BFS is the solver
-// the compass, click-to-walk and the screenshot autopilot all share.
-
-import { mulberry32, shuffle } from './random.js';
+// Garden generation. A seeded perfect maze first, then three promises are
+// planted and checked before any loop openings are cut:
+//   1. the Golden Gate sits in a dead-end leaf, so the whole garden can be
+//      explored without ending the level by accident;
+//   2. every amber door stands on the true route and truly blocks it —
+//      no loop opening may create a way around a door;
+//   3. each brass key lies in the region before its own door, in order.
+import { mulberry32, gardenSeed, shuffled } from './random.js';
 
 export const DIRS = [
-  { name: 'up', dx: 0, dy: -1, wall: 1, opposite: 4 },
-  { name: 'right', dx: 1, dy: 0, wall: 2, opposite: 8 },
-  { name: 'down', dx: 0, dy: 1, wall: 4, opposite: 1 },
-  { name: 'left', dx: -1, dy: 0, wall: 8, opposite: 2 },
+  { x: 1, y: 0, name: 'east' }, { x: -1, y: 0, name: 'west' },
+  { x: 0, y: 1, name: 'south' }, { x: 0, y: -1, name: 'north' },
 ];
-export const keyOf = (x, y) => `${x},${y}`;
-export const edgeKey = (ax, ay, bx, by) =>
-  ax < bx || (ax === bx && ay < by) ? `${ax},${ay}|${bx},${by}` : `${bx},${by}|${ax},${ay}`;
+export const cellKey = (x, y) => `${x},${y}`;
+export function edgeKey(ax, ay, bx, by) {
+  return ax < bx || (ax === bx && ay < by) ? `${ax},${ay}|${bx},${by}` : `${bx},${by}|${ax},${ay}`;
+}
+export const inBounds = (m, x, y) => x >= 0 && y >= 0 && x < m.w && y < m.h;
 
-function carvePerfectMaze(w, h, rng) {
-  const walls = new Uint8Array(w * h).fill(15);
-  const seen = new Uint8Array(w * h);
-  const stack = [[0, h - 1]];
-  seen[(h - 1) * w] = 1;
+// A passability test over edges. `doors` says which amber doors count as
+// open: 'none', 'all', or a Set of door indexes. `sheared` is the set of
+// hedge edges the shears have cut. `extra` may veto stepping into a cell.
+export function makePassable(maze, { doors = 'none', sheared = null, extra = null } = {}) {
+  const doorByEdge = new Map(maze.doors.map((d, i) => [edgeKey(d.a.x, d.a.y, d.b.x, d.b.y), i]));
+  return (a, b) => {
+    if (!inBounds(maze, b.x, b.y)) return false;
+    const ek = edgeKey(a.x, a.y, b.x, b.y);
+    if (maze.walls.has(ek) && !(sheared && sheared.has(ek))) return false;
+    const di = doorByEdge.get(ek);
+    if (di !== undefined && doors !== 'all' && !(doors instanceof Set && doors.has(di))) return false;
+    if (extra && !extra(b)) return false;
+    return true;
+  };
+}
+
+export function bfsDistances(maze, from, passable) {
+  const dist = new Map([[cellKey(from.x, from.y), 0]]);
+  const queue = [from];
+  for (let head = 0; head < queue.length; head++) {
+    const c = queue[head];
+    const d = dist.get(cellKey(c.x, c.y));
+    for (const dir of DIRS) {
+      const n = { x: c.x + dir.x, y: c.y + dir.y };
+      if (dist.has(cellKey(n.x, n.y)) || !passable(c, n)) continue;
+      dist.set(cellKey(n.x, n.y), d + 1);
+      queue.push(n);
+    }
+  }
+  return dist;
+}
+
+export function bfsPath(maze, from, to, passable) {
+  if (from.x === to.x && from.y === to.y) return [{ ...from }];
+  const prev = new Map([[cellKey(from.x, from.y), null]]);
+  const queue = [from];
+  for (let head = 0; head < queue.length; head++) {
+    const c = queue[head];
+    for (const dir of DIRS) {
+      const n = { x: c.x + dir.x, y: c.y + dir.y };
+      if (prev.has(cellKey(n.x, n.y)) || !passable(c, n)) continue;
+      prev.set(cellKey(n.x, n.y), c);
+      if (n.x === to.x && n.y === to.y) {
+        const path = [n];
+        let cur = c;
+        while (cur) { path.unshift(cur); cur = prev.get(cellKey(cur.x, cur.y)); }
+        return path;
+      }
+      queue.push(n);
+    }
+  }
+  return null;
+}
+
+export function degree(maze, x, y) {
+  let n = 0;
+  for (const dir of DIRS) {
+    const nx = x + dir.x, ny = y + dir.y;
+    if (inBounds(maze, nx, ny) && !maze.walls.has(edgeKey(x, y, nx, ny))) n++;
+  }
+  return n;
+}
+
+export function generateGarden(seed, index, cfg) {
+  const rng = mulberry32(gardenSeed(seed, index));
+  const { w, h } = cfg;
+  const maze = {
+    w, h, walls: new Set(), doors: [], keys: [], thorns: new Set(),
+    fireflies: [], shrine: null, wardenSpawn: null, waypoints: [],
+    start: { x: 0, y: h - 1 }, exit: null, route: [], parMoves: 0, parTime: 0,
+  };
+  // Start fully hedged, then carve a perfect maze with a backtracker.
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (x + 1 < w) maze.walls.add(edgeKey(x, y, x + 1, y));
+    if (y + 1 < h) maze.walls.add(edgeKey(x, y, x, y + 1));
+  }
+  const carved = new Set([cellKey(maze.start.x, maze.start.y)]);
+  const stack = [{ ...maze.start }];
   while (stack.length) {
-    const [x, y] = stack[stack.length - 1];
-    const options = DIRS.filter((d) => {
-      const nx = x + d.dx, ny = y + d.dy;
-      return nx >= 0 && ny >= 0 && nx < w && ny < h && !seen[ny * w + nx];
-    });
+    const c = stack[stack.length - 1];
+    const options = DIRS
+      .map((d) => ({ x: c.x + d.x, y: c.y + d.y }))
+      .filter((n) => inBounds(maze, n.x, n.y) && !carved.has(cellKey(n.x, n.y)));
     if (!options.length) { stack.pop(); continue; }
-    const d = options[Math.floor(rng() * options.length)];
-    const nx = x + d.dx, ny = y + d.dy;
-    walls[y * w + x] &= ~d.wall;
-    walls[ny * w + nx] &= ~d.opposite;
-    seen[ny * w + nx] = 1;
-    stack.push([nx, ny]);
+    const n = options[Math.floor(rng() * options.length)];
+    maze.walls.delete(edgeKey(c.x, c.y, n.x, n.y));
+    carved.add(cellKey(n.x, n.y));
+    stack.push(n);
   }
-  return walls;
-}
 
-function openLoops(walls, w, h, count, rng, regionOf = null) {
-  const candidates = [];
+  const open = makePassable(maze, { doors: 'all' });
+  const distFromStart = bfsDistances(maze, maze.start, open);
+  // The gate: the farthest dead-end leaf, so Wren can chart the whole
+  // garden and still choose the moment she steps through.
+  let bestExit = null, bestScore = -1;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    // Never open a loop into the exit cell: the Gate stays a dead end.
-    // A loop may only join cells in the same door-region, so a shortcut
-    // can never slip around a locked amber door.
-    const sameRegion = (nx, ny) => !regionOf || regionOf(x, y) === regionOf(nx, ny);
-    if (x + 1 < w && (walls[y * w + x] & 2) && !(y === 0 && x + 1 === w - 1) && sameRegion(x + 1, y)) candidates.push([x, y, DIRS[1]]);
-    if (y + 1 < h && (walls[y * w + x] & 4) && !(x === w - 1 && y + 1 === 0) && sameRegion(x, y + 1)) candidates.push([x, y, DIRS[2]]);
+    if (x === maze.start.x && y === maze.start.y) continue;
+    if (degree(maze, x, y) !== 1) continue;
+    const score = distFromStart.get(cellKey(x, y)) + rng() * 6;
+    if (score > bestScore) { bestScore = score; bestExit = { x, y }; }
   }
-  shuffle(rng, candidates);
-  const opened = [];
-  for (const [x, y, d] of candidates.slice(0, count)) {
-    walls[y * w + x] &= ~d.wall;
-    walls[(y + d.dy) * w + x + d.dx] &= ~d.opposite;
-    opened.push([x, y, d]);
-  }
-  return opened;
-}
+  maze.exit = bestExit;
+  maze.route = bfsPath(maze, maze.start, maze.exit, open);
+  const onRoute = new Set(maze.route.map((c) => cellKey(c.x, c.y)));
 
-// Breadth-first distances/parents. `blocked` holds edge keys that may not be
-// crossed (closed doors); `costly` cells (thorns) are priced so routes bend
-// around them when any alternative exists.
-export function bfs(maze, from, blocked = new Set(), costly = new Set()) {
-  const { w, h, walls } = maze;
-  const dist = new Map([[keyOf(from.x, from.y), 0]]);
-  const parent = new Map();
-  const queue = [{ x: from.x, y: from.y, d: 0 }];
-  const settled = new Set();
-  while (queue.length) {
-    let best = 0;
-    for (let i = 1; i < queue.length; i++) if (queue[i].d < queue[best].d) best = i;
-    const cur = queue.splice(best, 1)[0];
-    const ck = keyOf(cur.x, cur.y);
-    if (settled.has(ck)) continue;
-    settled.add(ck);
-    for (const d of DIRS) {
-      if (walls[cur.y * w + cur.x] & d.wall) continue;
-      const nx = cur.x + d.dx, ny = cur.y + d.dy;
-      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-      if (blocked.has(edgeKey(cur.x, cur.y, nx, ny))) continue;
-      const nk = keyOf(nx, ny);
-      const nd = cur.d + 1 + (costly.has(nk) ? 60 : 0);
-      if (nd < (dist.get(nk) ?? Infinity)) {
-        dist.set(nk, nd);
-        parent.set(nk, ck);
-        queue.push({ x: nx, y: ny, d: nd });
-      }
+  // Doors on the true route. Each candidate is judged by the size of the
+  // region it seals off, so the first garden area stays generous to chart
+  // before the key is ever needed.
+  const regionSize = (doorEdges) => {
+    const blocked = new Set(doorEdges.map((d) => edgeKey(d.a.x, d.a.y, d.b.x, d.b.y)));
+    const pass = (a, b) => inBounds(maze, b.x, b.y)
+      && !maze.walls.has(edgeKey(a.x, a.y, b.x, b.y)) && !blocked.has(edgeKey(a.x, a.y, b.x, b.y));
+    return bfsDistances(maze, maze.start, pass).size;
+  };
+  const targets = cfg.keys === 1 ? [0.8] : [0.45, 0.78];
+  const chosen = [];
+  for (let k = 0; k < cfg.keys; k++) {
+    let pick = null, pickScore = Infinity;
+    const lo = Math.floor(maze.route.length * (k === 0 ? 0.3 : 0.55));
+    const hi = Math.floor(maze.route.length * 0.92);
+    for (let i = lo; i < hi; i++) {
+      const cand = { a: maze.route[i], b: maze.route[i + 1] };
+      if (chosen.some((d) => edgeKey(d.a.x, d.a.y, d.b.x, d.b.y) === edgeKey(cand.a.x, cand.a.y, cand.b.x, cand.b.y))) continue;
+      if (chosen.length && i <= maze.route.findIndex((c) => c.x === chosen[chosen.length - 1].b.x && c.y === chosen[chosen.length - 1].b.y)) continue;
+      const frac = regionSize([...chosen, cand]) / (w * h);
+      const score = Math.abs(frac - targets[k]) + rng() * 0.01;
+      if (score < pickScore) { pickScore = score; pick = cand; }
     }
+    chosen.push(pick);
   }
-  return { dist, parent };
-}
+  maze.doors = chosen.map((d) => ({ a: { ...d.a }, b: { ...d.b }, open: false }));
 
-export function pathTo(bfsResult, to) {
-  const { dist, parent } = bfsResult;
-  let k = keyOf(to.x, to.y);
-  if (!dist.has(k)) return null;
-  const cells = [];
-  while (k) {
-    const [x, y] = k.split(',').map(Number);
-    cells.push({ x, y });
-    k = parent.get(k);
-  }
-  return cells.reverse();
-}
-
-export function shortestPath(maze, from, to, blocked, costly) {
-  return pathTo(bfs(maze, from, blocked, costly), to);
-}
-
-function degree(walls, w, x, y) {
-  return DIRS.filter((d) => !(walls[y * w + x] & d.wall)).length;
-}
-
-export function generateLevel(def, seed) {
-  const rng = mulberry32(seed);
-  const { w, h } = def;
-  // The Golden Gate must be a dead end. If the exit cell has two openings,
-  // the whole branch beyond it is unreachable without ending the level
-  // (seed 7 L1: only 50/165 cells explorable, map could never pass 30%).
-  // Re-carve with the same seeded stream until the exit is a leaf; the
-  // maze stays perfect and fully connected, so every cell can be walked
-  // and lit on the minimap before the Gate is taken.
-  let walls = carvePerfectMaze(w, h, rng);
-  for (let tries = 0; tries < 80 && degree(walls, w, w - 1, 0) !== 1; tries++) {
-    walls = carvePerfectMaze(w, h, rng);
-  }
-  const maze = { w, h, walls, start: { x: 0, y: h - 1 }, exit: { x: w - 1, y: 0 } };
-
-  // Doors sit on the true route of the perfect maze, planted before any
-  // loop openings exist, so the Gate really lies behind them.
-  const route = shortestPath(maze, maze.start, maze.exit);
-  const doors = [];
-  // Pick each door edge on the route so the region before it holds a fair
-  // share of the maze — the key hunt needs room, and the map should be
-  // honestly half-lit by the time the amber door swings.
-  const regionTargets = def.doors === 1 ? [0.55] : def.doors === 2 ? [0.34, 0.68] : [];
-  let minIndex = 1;
-  for (const target of regionTargets) {
-    let best = null;
-    for (let i = minIndex; i < route.length - 1; i++) {
-      const a = route[i], b = route[i + 1];
-      const edge = edgeKey(a.x, a.y, b.x, b.y);
-      const blocked = new Set([...doors.map((d) => d.edge), edge]);
-      const region = bfs(maze, maze.start, blocked).dist.size / (w * h);
-      const edgePenalty = (b.x >= w - 2 || b.y <= 1) ? 0.08 : 0;
-      // A door beside the Gate (or beside the previous door) makes the
-      // key hunt pointless even when its region share looks right, so
-      // doors are pushed toward the middle of the maze in space, too.
-      const exitDist = Math.abs(b.x - (w - 1)) + Math.abs(b.y);
-      const exitPenalty = Math.max(0, 8 - exitDist) * 0.02;
-      const prev = doors[doors.length - 1];
-      const prevPenalty = prev
-        ? Math.max(0, 7 - (Math.abs(b.x - prev.b.x) + Math.abs(b.y - prev.b.y))) * 0.015 : 0;
-      const score = Math.abs(region - target) + Math.max(0, 9 - (route.length - 1 - i)) * 0.035
-        + edgePenalty + exitPenalty + prevPenalty;
-      if (!best || score < best.score) best = { i, a, b, edge, score };
-    }
-    doors.push({ a: best.a, b: best.b, edge: best.edge, need: doors.length + 1, open: false });
-    minIndex = best.i + 2;
-  }
-  // Loop openings (shortcuts) only inside one door-region: label each
-  // cell by which side of the locked doors it sits on, then open loops
-  // that join cells with the same label. (Planting doors after loops and
-  // regrowing bypasses shut left some seeds with a Gate reachable
-  // without the key, because the tree path moved around the door.)
-  const doorEdges = new Set(doors.map((d) => d.edge));
-  const regionLabel = new Int16Array(w * h).fill(-1);
-  let nextLabel = 0;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    if (regionLabel[y * w + x] !== -1) continue;
-    const label = nextLabel++;
-    const stack = [[x, y]];
-    regionLabel[y * w + x] = label;
-    while (stack.length) {
-      const [cx, cy] = stack.pop();
-      for (const d of DIRS) {
-        if (walls[cy * w + cx] & d.wall) continue;
-        const nx = cx + d.dx, ny = cy + d.dy;
-        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-        if (doorEdges.has(edgeKey(cx, cy, nx, ny))) continue;
-        if (regionLabel[ny * w + nx] !== -1) continue;
-        regionLabel[ny * w + nx] = label;
-        stack.push([nx, ny]);
-      }
-    }
-  }
-  openLoops(walls, w, h, def.loops, rng, (x, y) => regionLabel[y * w + x]);
-
-  // Nothing may hide beyond the Golden Gate: stepping on the exit ends the
-  // level, so every key, thorn and firefly must be reachable without it.
-  const exitEdges = new Set(DIRS.map((d) =>
-    edgeKey(maze.exit.x, maze.exit.y, maze.exit.x + d.dx, maze.exit.y + d.dy)));
-  const reachableNoExit = bfs(maze, maze.start, exitEdges).dist;
-
-  // Keys: key n must be reachable once doors before it are open, and far
-  // enough from the start to be a real detour. Dead ends preferred.
-  const taken = new Set([keyOf(maze.start.x, maze.start.y), keyOf(maze.exit.x, maze.exit.y)]);
-  const keys = [];
-  for (let n = 0; n < def.doors; n++) {
-    const blocked = new Set(doors.slice(n).map((d) => d.edge));
-    const { dist } = bfs(maze, maze.start, blocked);
-    const spots = [];
+  // Keys, in order: key k must be reachable once doors before it are open,
+  // and unreachable before that. Dead ends off the route score best.
+  const taken = new Set([cellKey(maze.start.x, maze.start.y), cellKey(maze.exit.x, maze.exit.y)]);
+  for (let k = 0; k < cfg.keys; k++) {
+    const reach = bfsDistances(maze, maze.start, makePassable(maze, { doors: new Set([...Array(k).keys()]) }));
+    let pick = null, pickScore = -Infinity;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const k = keyOf(x, y);
-      if (taken.has(k) || !dist.has(k) || !reachableNoExit.has(k)) continue;
-      spots.push({ x, y, score: dist.get(k) + (degree(walls, w, x, y) === 1 ? 14 : 0) + rng() * 6 });
+      const ck = cellKey(x, y);
+      if (taken.has(ck) || !reach.has(ck)) continue;
+      const score = reach.get(ck) * 0.6 + (degree(maze, x, y) === 1 ? 14 : 0)
+        - (onRoute.has(ck) ? 10 : 0) + rng() * 8;
+      if (score > pickScore) { pickScore = score; pick = { x, y }; }
     }
-    spots.sort((a, b) => b.score - a.score);
-    const pick = spots[0];
-    keys.push({ x: pick.x, y: pick.y, taken: false });
-    taken.add(keyOf(pick.x, pick.y));
+    maze.keys.push({ ...pick, taken: false });
+    taken.add(cellKey(pick.x, pick.y));
   }
 
-  const fromStart = bfs(maze, maze.start).dist;
-  const onRoute = new Set(route.map((c) => keyOf(c.x, c.y)));
-  const spreadPick = (count, scoreFn) => {
-    const spots = [];
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const k = keyOf(x, y);
-      if (taken.has(k) || !reachableNoExit.has(k)) continue;
-      spots.push({ x, y, score: scoreFn(x, y, k) });
+  // Loop openings for kinder routing — each one must keep every promise:
+  // the gate stays sealed without its doors, keys stay in their regions,
+  // and the exit leaf keeps its single entrance.
+  const promisesHold = () => {
+    const sealed = bfsDistances(maze, maze.start, makePassable(maze, { doors: 'none' }));
+    if (sealed.has(cellKey(maze.exit.x, maze.exit.y))) return false;
+    for (let k = 0; k < cfg.keys; k++) {
+      const before = bfsDistances(maze, maze.start, makePassable(maze, { doors: new Set([...Array(k).keys()]) }));
+      if (!before.has(cellKey(maze.keys[k].x, maze.keys[k].y))) return false;
     }
-    spots.sort((a, b) => b.score - a.score);
+    return degree(maze, maze.exit.x, maze.exit.y) === 1;
+  };
+  const wallList = shuffled([...maze.walls], rng);
+  let loopsWanted = Math.round(w * h * 0.07);
+  for (const ek of wallList) {
+    if (loopsWanted <= 0) break;
+    const [a, b] = ek.split('|').map((s) => { const [x, y] = s.split(',').map(Number); return { x, y }; });
+    if ((a.x === maze.exit.x && a.y === maze.exit.y) || (b.x === maze.exit.x && b.y === maze.exit.y)) continue;
+    maze.walls.delete(ek);
+    if (promisesHold()) loopsWanted--;
+    else maze.walls.add(ek);
+  }
+  maze.route = bfsPath(maze, maze.start, maze.exit, makePassable(maze, { doors: 'all' }));
+
+  // Scatter the living things. Dead ends and off-route cells first, with
+  // breathing room between picks so the garden reads at a glance.
+  const dist = bfsDistances(maze, maze.start, makePassable(maze, { doors: 'all' }));
+  const maxDist = Math.max(...dist.values());
+  const scatter = (count, scoreFn, minSep) => {
+    const cells = [];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const ck = cellKey(x, y);
+      if (taken.has(ck)) continue;
+      cells.push({ x, y, score: scoreFn(x, y, ck) });
+    }
+    cells.sort((p, q) => q.score - p.score);
     const picks = [];
-    for (const s of spots) {
+    for (const c of cells) {
       if (picks.length >= count) break;
-      if (picks.some((p) => Math.abs(p.x - s.x) + Math.abs(p.y - s.y) < 4)) continue;
-      picks.push(s);
-      taken.add(keyOf(s.x, s.y));
-    }
-    for (const s of spots) { // top up if the spread rule starved us
-      if (picks.length >= count) break;
-      if (!taken.has(keyOf(s.x, s.y))) { picks.push(s); taken.add(keyOf(s.x, s.y)); }
+      if (picks.some((p) => Math.abs(p.x - c.x) + Math.abs(p.y - c.y) < minSep)) continue;
+      picks.push({ x: c.x, y: c.y });
+      taken.add(cellKey(c.x, c.y));
     }
     return picks;
   };
+  if (cfg.shrine) {
+    // Before the last door, so the blessing is usable mid-garden.
+    const beforeLast = bfsDistances(maze, maze.start, makePassable(maze, {
+      doors: new Set([...Array(Math.max(0, cfg.keys - 1)).keys()]),
+    }));
+    const [s] = scatter(1, (x, y, ck) => (beforeLast.has(ck) ? dist.get(ck) : -999)
+      + (degree(maze, x, y) === 1 ? 16 : 0) - (onRoute.has(ck) ? 8 : 0) + rng() * 6, 0);
+    maze.shrine = { ...s, used: false };
+  }
+  maze.fireflies = scatter(cfg.fireflies,
+    (x, y, ck) => (degree(maze, x, y) === 1 ? 12 : 0) - (onRoute.has(ck) ? 4 : 0) + rng() * 14, 3)
+    .map((c) => ({ ...c, taken: false }));
+  // Thorns sting, but they must never seal a corridor: a thorn cell is
+  // only planted if every key, firefly, shrine and the gate stay reachable
+  // with all thorn cells treated as blocked.
+  const specials = [...maze.keys, ...maze.fireflies, maze.exit, ...(maze.shrine ? [maze.shrine] : [])];
+  const thornCandidates = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ck = cellKey(x, y);
+    if (taken.has(ck)) continue;
+    thornCandidates.push({
+      x, y,
+      score: (degree(maze, x, y) <= 2 ? 8 : 0) - (onRoute.has(ck) ? 12 : 0) + rng() * 10,
+    });
+  }
+  thornCandidates.sort((a, b) => b.score - a.score);
+  for (const c of thornCandidates) {
+    if (maze.thorns.size >= cfg.thorns) break;
+    if ([...maze.thorns].some((ck) => {
+      const [tx, ty] = ck.split(',').map(Number);
+      return Math.abs(tx - c.x) + Math.abs(ty - c.y) < 3;
+    })) continue;
+    const blocked = new Set([...maze.thorns, cellKey(c.x, c.y)]);
+    const reach = bfsDistances(maze, maze.start, makePassable(maze, {
+      doors: 'all', extra: (cell) => !blocked.has(cellKey(cell.x, cell.y)),
+    }));
+    if (!specials.every((sp) => reach.has(cellKey(sp.x, sp.y)))) continue;
+    maze.thorns.add(cellKey(c.x, c.y));
+    taken.add(cellKey(c.x, c.y));
+  }
+  // Guarantee a chainable firefly pair before the first door: two lights
+  // within a short walk, so the combo chain is always on the table.
+  {
+    const preDoor = bfsDistances(maze, maze.start, makePassable(maze, { doors: 'none' }));
+    const early = maze.fireflies.filter((f) => preDoor.has(cellKey(f.x, f.y)));
+    let chainable = false;
+    for (const a of early) {
+      const d = bfsDistances(maze, a, makePassable(maze, {
+        doors: 'none', extra: (c) => !maze.thorns.has(cellKey(c.x, c.y)),
+      }));
+      if (early.some((b) => b !== a && (d.get(cellKey(b.x, b.y)) ?? 999) <= 12)) chainable = true;
+    }
+    if (!chainable && maze.fireflies.length >= 2) {
+      const anchor = (early.length ? early : maze.fireflies).slice()
+        .sort((a, b) => (Math.abs(a.x - w / 2) + Math.abs(a.y - h / 2))
+          - (Math.abs(b.x - w / 2) + Math.abs(b.y - h / 2)))[0];
+      const d = bfsDistances(maze, anchor, makePassable(maze, { doors: 'none' }));
+      let best = null, bestScore = -Infinity;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const ck = cellKey(x, y);
+        const dd = d.get(ck);
+        if (dd === undefined || dd < 5 || dd > 11 || taken.has(ck)) continue;
+        const score = (degree(maze, x, y) === 1 ? 10 : 0) - Math.abs(dd - 8) - (Math.abs(x - w / 2) + Math.abs(y - h / 2)) * 0.8 + rng() * 5;
+        if (score > bestScore) { bestScore = score; best = { x, y }; }
+      }
+      if (best) {
+        const mover = maze.fireflies.find((f) => f !== anchor && !early.includes(f))
+          || maze.fireflies.find((f) => f !== anchor);
+        taken.delete(cellKey(mover.x, mover.y));
+        mover.x = best.x; mover.y = best.y;
+        taken.add(cellKey(best.x, best.y));
+      }
+    }
+  }
+  if (cfg.warden) {
+    const [spawn] = scatter(1, (x, y, ck) => (dist.get(ck) > maxDist * 0.55 ? dist.get(ck) : -99) + rng() * 8, 0);
+    maze.wardenSpawn = spawn;
+    maze.waypoints = scatter(4, (x, y, ck) => (degree(maze, x, y) === 1 ? 10 : 0) + rng() * 16, 5);
+    // Waypoints are patrol stops, not pickups: free their cells again.
+    for (const wp of maze.waypoints) taken.delete(cellKey(wp.x, wp.y));
+  }
+  maze.parMoves = Math.round(w * h * cfg.par);
+  maze.parTime = Math.round(maze.parMoves * 0.85);
+  return maze;
+}
 
-  // Thorns: dead ends and tempting wrong turns, never on the true route's
-  // early steps, so a careful player can always walk clean.
-  const thorns = spreadPick(def.thorns, (x, y, k) =>
-    (degree(walls, w, x, y) === 1 ? 30 : 0) + (onRoute.has(k) ? -18 : 8) +
-    Math.min(20, fromStart.get(k) ?? 0) * 0.4 + rng() * 8)
-    .map(({ x, y }) => ({ x, y }));
-
-  // Fireflies: off-route glows worth leaving the path for.
-  const fireflies = spreadPick(def.fireflies, (x, y, k) =>
-    (degree(walls, w, x, y) === 1 ? 16 : 0) + (onRoute.has(k) ? 0 : 10) -
-    Math.abs((fromStart.get(k) ?? 0) - route.length * 0.42) * 0.45 + rng() * 8)
-    .map(({ x, y }) => ({ x, y, taken: false }));
-
-  return { ...maze, doors, keys, thorns, fireflies, routeLength: route.length };
+// The promises, checked from outside — the seed sweep leans on this.
+export function validateGarden(seed, index, cfg) {
+  const m = generateGarden(seed, index, cfg);
+  const all = bfsDistances(m, m.start, makePassable(m, { doors: 'all' }));
+  const sealed = bfsDistances(m, m.start, makePassable(m, { doors: 'none' }));
+  const checks = {
+    exitLeaf: degree(m, m.exit.x, m.exit.y) === 1,
+    exitReachable: all.has(cellKey(m.exit.x, m.exit.y)),
+    gateSealed: !sealed.has(cellKey(m.exit.x, m.exit.y)),
+    keysInOrder: m.keys.every((key, k) => {
+      const reach = bfsDistances(m, m.start, makePassable(m, { doors: new Set([...Array(k).keys()]) }));
+      return reach.has(cellKey(key.x, key.y));
+    }),
+    counts: m.keys.length === cfg.keys && m.doors.length === cfg.keys
+      && m.fireflies.length === cfg.fireflies && m.thorns.size === cfg.thorns,
+    wardenFar: !cfg.warden || (all.get(cellKey(m.wardenSpawn.x, m.wardenSpawn.y)) > 6),
+  };
+  checks.ok = Object.values(checks).every(Boolean);
+  return checks;
 }

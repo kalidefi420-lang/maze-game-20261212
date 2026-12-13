@@ -1,6 +1,5 @@
-// Seeded randomness only: the same seed always grows the same hedge, and
-// decorative speckle is hashed from coordinates so frames never shimmer.
-
+// Deterministic randomness: every garden, speckle and berry comes from a
+// seeded stream, so a seed always grows the same six gardens.
 export function mulberry32(seed) {
   let a = seed >>> 0;
   return function next() {
@@ -12,17 +11,22 @@ export function mulberry32(seed) {
   };
 }
 
-export function shuffle(rng, list) {
-  for (let i = list.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [list[i], list[j]] = [list[j], list[i]];
-  }
-  return list;
+export function gardenSeed(seed, index) {
+  return (Math.imul(seed ^ 0x51ab3, 2654435761) ^ Math.imul(index + 1, 0x9e3779b9)) >>> 0;
 }
 
-// Deterministic 0..1 hash of integer coordinates (texture speckle, leaves).
-export function hash2(x, y, salt = 0) {
-  let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(salt | 0, 1442695041);
+// Stable 0..1 hash for decoration: same cell, same tufts, every frame.
+export function hash01(x, y, salt = 0) {
+  let h = Math.imul(x + 101, 374761393) ^ Math.imul(y + 57, 668265263) ^ Math.imul(salt + 1, 2246822519);
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+export function shuffled(list, rng) {
+  const out = list.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }

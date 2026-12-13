@@ -1,114 +1,81 @@
-// Ember Lantern Maze — every tuning number and colour in one place.
-// The LOOK block holds the winning evolution parameters (g4-v28, chosen from
-// 250 variants): dense hedge texture, brighter minimap, bigger Wren and
-// thorns, warmer golds, cooler backdrop. Render/minimap read only these.
-// Fix round: hedge hue/saturation/edge toned from bright teal-neon back to
-// the winner images' calmer green (sampled median hue ~147, softer edge),
-// keeping texture, minimap brightness and Wren/thorn scale untouched.
-// Final round (field evidence): visited floor becomes light warm parchment
-// so corridors read at a glance against a thicker, brighter hedge; the
-// unvisited floor stays dark dusk-green, so the lantern's memory — and the
-// filling map — is visible in the maze itself, not only in the minimap.
-
-export const VIEW = { w: 1280, h: 720 };
-export const MAZE_BOX = { x: 16, y: 16, w: 890, h: 688 };
-export const HUD_BOX = { x: 922, y: 16, w: 342, h: 688 };
-
-export const LOOK = {
-  hedgeTexture: 0.81,    // speckle density on hedge walls
-  leafClusters: 0.60,    // chance a wall segment grows leaf ellipses
-  edgeHighlight: 1.12,   // wall top highlight width/brightness factor
-  wallThickness: 1.28,   // hedge tube thickness factor (reads at 768px)
-  hedgeHue: -7,          // degrees the greens lean (negative = true green)
-  hedgeSat: 0.94,        // hedge/floor saturation factor
-  floorTexture: 0.52,    // speckle density on floor cells
-  floorWarmth: 0.52,     // how warm visited floor glows
-  visitedContrast: 0.77, // visited floor depth (parchment, see COLORS)
-  gateGlow: 1.45,        // Golden Gate glow radius factor
-  gateWarmth: 0.93,      // gate golds lean orange
-  wrenScale: 1.28,       // Wren drawn bigger, with outline + name tag
-  lanternGlow: 1.48,     // lantern light radius factor
-  fireflyGlow: 1.07,     // firefly halo factor
-  thornScale: 1.15,      // thorn tufts bigger
-  minimapContrast: 1.49, // minimap lit/seen brightness, exit star size
-  hudScale: 1.025,       // HUD text 2.5% bigger (checked: nothing overflows)
-  panelAlpha: 0.78,      // title/win panel background alpha
-  trailAlpha: 0.77,      // visited-cell outline alpha factor
-  paletteWarmth: -1.0,   // backdrop/panel hues run cooler
-};
-
-const sat = (base) => Math.round(base * LOOK.hedgeSat);
-export const COLORS = {
-  backdrop: `hsl(${150 + LOOK.paletteWarmth * 6}, 30%, 5%)`,
-  panel: `hsla(${152 + LOOK.paletteWarmth * 6}, 28%, 7%, ${LOOK.panelAlpha})`,
-  hudPanel: `hsl(${150 + LOOK.paletteWarmth * 6}, 30%, 7%)`,
-  hedgeDark: `hsl(${158 + LOOK.hedgeHue}, ${sat(44)}%, 15%)`,
-  hedgeMid: `hsl(${156 + LOOK.hedgeHue}, ${sat(42)}%, 26%)`,
-  hedgeLight: `hsl(${154 + LOOK.hedgeHue}, ${sat(46)}%, 38%)`,
-  hedgeEdge: `hsl(${150 + LOOK.hedgeHue}, ${sat(50)}%, ${Math.round(30 + 9 * LOOK.edgeHighlight)}%)`,
-  leaf: `hsl(${146 + LOOK.hedgeHue}, ${sat(48)}%, 44%)`,
-  floorDark: `hsl(${140 + LOOK.hedgeHue}, ${sat(30)}%, 11%)`,
-  floorSeen: `hsl(${132 + LOOK.hedgeHue}, ${sat(28)}%, 17%)`,
-  // Visited = warm parchment in two checker tones; unvisited stays dark.
-  floorVisited: `hsl(${40 + LOOK.floorWarmth * 6}, 58%, 64%)`,
-  floorVisitedAlt: `hsl(${36 + LOOK.floorWarmth * 6}, 52%, 57%)`,
-  floorVisitedEdge: `hsla(34, 62%, 34%, ${0.55 * LOOK.trailAlpha})`,
-  gold: `hsl(${44 - LOOK.gateWarmth * 6}, 96%, 58%)`,
-  goldBright: `hsl(${48 - LOOK.gateWarmth * 6}, 100%, 68%)`,
-  goldDeep: `hsl(${36 - LOOK.gateWarmth * 5}, 88%, 42%)`,
-  amberDoor: `hsl(${34 - LOOK.gateWarmth * 4}, 82%, 40%)`,
-  cream: '#f7ecd2',
-  creamDim: '#cdbfa4',
-  heart: '#f2607e',
-  heartEmpty: '#4a2b33',
-  thorn: '#c22e46',
-  thornDark: '#6e1224',
-  cloak: '#7b4fd0',
-  cloakDark: '#55339c',
-  mapLit: '#f6dc9a', // parchment, matching the visited floor
-  mapSeen: `hsl(${150 + LOOK.hedgeHue}, ${sat(40)}%, ${Math.round(16 * LOOK.minimapContrast)}%)`,
-  mapDark: '#0a1a12',
-};
-
-// par = cumulative move budget through that level (exploration included),
-// shown beside MOVES so a run always has a target to beat. Display only.
-export const LEVELS = [
-  { name: 'Dusk Hedge', w: 15, h: 11, doors: 0, thorns: 2, fireflies: 2, loops: 0, par: 150 },
-  { name: 'Thorn Gallery', w: 21, h: 15, doors: 1, thorns: 6, fireflies: 4, loops: 5, par: 450 },
-  { name: 'Ember Deep', w: 25, h: 19, doors: 2, thorns: 9, fireflies: 5, loops: 8, par: 780 },
+// The six gardens of the campaign, and the biome palette each one wears.
+// Tools arrive as the gardens deepen: compass first, then chalk, then the
+// warden's garden adds shears and the flare that drives him off.
+export const GARDENS = [
+  {
+    name: 'Dusk Hedge', w: 17, h: 11, keys: 1, thorns: 2, fireflies: 3,
+    warden: false, huntRadius: 0, wardenEvery: 2, shrine: false, par: 1.3,
+    tools: { compass: 3, chalk: 0, shears: 0, flare: 0 },
+    palette: {
+      bg: '#16241a', panel: '#1d2f21', frame: '#2e4a33',
+      floorA: '#f8e0a6', floorB: '#f2cd82', paleA: '#8fa08a', paleB: '#7f927c',
+      seenA: '#c2b184', seenB: '#b3a276',
+      hedge: '#2f6b3c', hedgeDark: '#1c4526', hedgeLight: '#4c9455', berry: '#d94f6a',
+      accent: '#f2c14e', banner: '#24382a',
+    },
+  },
+  {
+    name: 'Chalk Rows', w: 19, h: 13, keys: 1, thorns: 3, fireflies: 4,
+    warden: false, huntRadius: 0, wardenEvery: 2, shrine: true, par: 1.3,
+    tools: { compass: 3, chalk: 6, shears: 0, flare: 0 },
+    palette: {
+      bg: '#2a1a22', panel: '#38222e', frame: '#553243',
+      floorA: '#f8dcb0', floorB: '#f0c48c', paleA: '#9d8f96', paleB: '#8d7f8a',
+      seenA: '#c9ab90', seenB: '#b99c82',
+      hedge: '#6b3a4a', hedgeDark: '#472331', hedgeLight: '#96566a', berry: '#f2c14e',
+      accent: '#ffb3c2', banner: '#402632',
+    },
+  },
+  {
+    name: "Warden's Rows", w: 21, h: 14, keys: 1, thorns: 4, fireflies: 5,
+    warden: true, huntRadius: 5, wardenEvery: 2, shrine: true, par: 1.32,
+    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
+    palette: {
+      bg: '#26190d', panel: '#33220f', frame: '#54401c',
+      floorA: '#fae2a8', floorB: '#f4cc7e', paleA: '#93a08b', paleB: '#82947e',
+      seenA: '#c9b489', seenB: '#baa67b',
+      hedge: '#4a6b2a', hedgeDark: '#2e4718', hedgeLight: '#71963f', berry: '#e2543e',
+      accent: '#ffb03a', banner: '#3d2c12',
+    },
+  },
+  {
+    name: 'Thorn Gallery', w: 23, h: 15, keys: 2, thorns: 6, fireflies: 5,
+    warden: true, huntRadius: 6, wardenEvery: 2, shrine: true, par: 1.32,
+    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
+    palette: {
+      bg: '#0f2626', panel: '#163333', frame: '#245050',
+      floorA: '#f6e0aa', floorB: '#eecb86', paleA: '#7f9a94', paleB: '#6f8c86',
+      seenA: '#b8b18a', seenB: '#a8a17c',
+      hedge: '#1f6b5a', hedgeDark: '#12453a', hedgeLight: '#35967d', berry: '#ff7a59',
+      accent: '#5ee0c0', banner: '#1b3d3a',
+    },
+  },
+  {
+    name: 'Ember Deep', w: 25, h: 16, keys: 2, thorns: 7, fireflies: 6,
+    warden: true, huntRadius: 6, wardenEvery: 2, shrine: true, par: 1.34,
+    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
+    palette: {
+      bg: '#1e1530', panel: '#291d42', frame: '#423064',
+      floorA: '#f8deb0', floorB: '#f0c68c', paleA: '#8d87a3', paleB: '#7d7594',
+      seenA: '#c2a98f', seenB: '#b29a81',
+      hedge: '#4a3a7a', hedgeDark: '#2e2352', hedgeLight: '#6d57a8', berry: '#ffb03a',
+      accent: '#c9a7ff', banner: '#31234e',
+    },
+  },
+  {
+    name: 'Dawn Gate', w: 27, h: 17, keys: 2, thorns: 8, fireflies: 6,
+    warden: true, huntRadius: 5, wardenEvery: 1, shrine: true, par: 1.34,
+    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
+    palette: {
+      bg: '#2b1f0e', panel: '#3a2b13', frame: '#5f471d',
+      floorA: '#fce6ae', floorB: '#f6d284', paleA: '#a39a80', paleB: '#948b72',
+      seenA: '#d0ba8a', seenB: '#c0aa7c',
+      hedge: '#5a7a2e', hedgeDark: '#3a521c', hedgeLight: '#84a844', berry: '#e2543e',
+      accent: '#ffd75e', banner: '#463416',
+    },
+  },
 ];
-export const TOTAL_FIREFLIES = LEVELS.reduce((sum, l) => sum + l.fireflies, 0);
 
-export const RULES = {
-  heartsPerRun: 3,
-  compassPerLevel: 3,
-  compassMs: 3000,
-  thornPenaltyMs: 5000,
-  stepMs: 120,
-  hitPauseMs: 90,
-};
-
-// Clickable HUD/panel regions, shared by render (drawing) and input (hits).
-export const BUTTONS = {
-  compass: { x: HUD_BOX.x, y: 294, w: HUD_BOX.w, h: 42 },
-  pause: { x: HUD_BOX.x, y: 612, w: 106, h: 38 },
-  restart: { x: HUD_BOX.x + 118, y: 612, w: 106, h: 38 },
-  mute: { x: HUD_BOX.x + 236, y: 612, w: 106, h: 38 },
-  panel: { x: 300, y: 520, w: 320, h: 58 },
-};
-
-export function cellSize(level) {
-  return Math.floor(Math.min(MAZE_BOX.w / level.w, MAZE_BOX.h / level.h));
-}
-export function mazeOrigin(level) {
-  const cell = cellSize(level);
-  return {
-    cell,
-    x: MAZE_BOX.x + Math.round((MAZE_BOX.w - cell * level.w) / 2),
-    y: MAZE_BOX.y + Math.round((MAZE_BOX.h - cell * level.h) / 2),
-  };
-}
-export function formatTime(ms) {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
-}
+export const TOTAL_FIREFLIES = GARDENS.reduce((sum, g) => sum + g.fireflies, 0);
+export const CHAIN_WINDOW = 18; // moves to keep a firefly chain alive
+export const CHAIN_MAX = 5;

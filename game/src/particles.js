@@ -1,129 +1,67 @@
-// Presentation-only juice: pooled particles, floating popups, trauma-based
-// screen shake, hit flash, zoom punch and compass rings. It reads world
-// events and never touches gameplay state, so determinism is safe. Its own
-// seeded rng keeps staged screenshots identical frame for frame.
+// Presentation-only juice: bursts, floating score popups, expanding rings.
+// Nothing here feeds back into rules or randomness — events come in, pixels
+// go out, and the deterministic core never notices.
+import { hash01 } from './random.js';
 
-import { mulberry32 } from './random.js';
-
-const POOL = 420;
-
-export function createJuice() {
-  return {
-    rng: mulberry32(0x1a2b3c),
-    particles: Array.from({ length: POOL }, () => ({ alive: false })),
-    popups: [],
-    rings: [],
-    trauma: 0,
-    flashRed: 0,
-    flashGold: 0,
-    zoom: 1,
-    zoomUntil: 0,
-    squashUntil: 0,
-    heartPopUntil: 0,
-    doorRattle: null, // {door, until}
-    nowMs: 0,
-  };
+export function makeFx() {
+  return { particles: [], popups: [], rings: [], trauma: 0, flash: 0, flashColor: '#ffffff', hitPause: 0, seedTick: 0 };
 }
 
-function spawn(juice, p) {
-  const slot = juice.particles.find((q) => !q.alive);
-  if (slot) Object.assign(slot, p, { alive: true, age: 0 });
-}
-
-export function burst(juice, x, y, { count = 12, color = '#ffd76a', speed = 130, life = 620, size = 3.4, gravity = 240 } = {}) {
+export function burst(fx, x, y, colors, count = 12, speed = 1.6) {
+  fx.seedTick++;
   for (let i = 0; i < count; i++) {
-    const a = juice.rng() * Math.PI * 2;
-    const v = speed * (0.35 + juice.rng() * 0.85);
-    spawn(juice, {
-      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40,
-      life: life * (0.6 + juice.rng() * 0.7), size: size * (0.6 + juice.rng() * 0.9),
-      color, gravity, spin: (juice.rng() - 0.5) * 9, rect: false,
+    const a = hash01(i, fx.seedTick, 7) * Math.PI * 2;
+    const v = speed * (0.35 + hash01(i, fx.seedTick, 8) * 0.9);
+    fx.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.7,
+      life: 0, maxLife: 0.45 + hash01(i, fx.seedTick, 9) * 0.5,
+      size: 0.05 + hash01(i, fx.seedTick, 10) * 0.09,
+      color: colors[i % colors.length], gravity: 2.6, shape: 'dot',
+    });
+  }
+  if (fx.particles.length > 420) fx.particles.splice(0, fx.particles.length - 420);
+}
+
+export function confetti(fx, w, h, count = 90) {
+  const colors = ['#ffd75e', '#ff7a9c', '#5ee0c0', '#c9a7ff', '#ffb03a', '#ffffff'];
+  fx.seedTick++;
+  for (let i = 0; i < count; i++) {
+    fx.particles.push({
+      x: hash01(i, fx.seedTick, 21) * w, y: -hash01(i, fx.seedTick, 22) * h * 0.5,
+      vx: (hash01(i, fx.seedTick, 23) - 0.5) * 0.8, vy: 1.1 + hash01(i, fx.seedTick, 24) * 1.4,
+      life: 0, maxLife: 2.6 + hash01(i, fx.seedTick, 25) * 1.6,
+      size: 0.07 + hash01(i, fx.seedTick, 26) * 0.08,
+      color: colors[i % colors.length], gravity: 0.25, shape: 'rect',
+      spin: hash01(i, fx.seedTick, 27) * 9,
     });
   }
 }
 
-export function confetti(juice, w) {
-  const colors = ['#ffd76a', '#f2607e', '#57c98a', '#7b4fd0', '#f7ecd2', '#f2b84b'];
-  for (let i = 0; i < 130; i++) {
-    spawn(juice, {
-      x: juice.rng() * w, y: -20 - juice.rng() * 260,
-      vx: (juice.rng() - 0.5) * 70, vy: 90 + juice.rng() * 150,
-      life: 2600 + juice.rng() * 1600, size: 4 + juice.rng() * 5,
-      color: colors[i % colors.length], gravity: 55,
-      spin: (juice.rng() - 0.5) * 12, rect: true, angle: juice.rng() * 6.28,
-    });
-  }
+export function popup(fx, x, y, text, color = '#ffe9a8', big = false) {
+  fx.popups.push({ x, y, text, color, big, life: 0, maxLife: big ? 2.8 : 2.2 });
+  if (fx.popups.length > 6) fx.popups.shift();
 }
 
-export function popup(juice, x, y, text, color = '#ffd76a') {
-  juice.popups.push({ x, y, text, color, age: 0, life: 1450 });
+export function ring(fx, x, y, color, maxR = 3.2) {
+  fx.rings.push({ x, y, color, life: 0, maxLife: 0.9, maxR });
 }
 
-export function updateJuice(juice, dtMs) {
-  juice.nowMs += dtMs;
-  const dt = dtMs / 1000;
-  juice.trauma = Math.max(0, juice.trauma - dt * 1.7);
-  juice.flashRed = Math.max(0, juice.flashRed - dt * 2.4);
-  juice.flashGold = Math.max(0, juice.flashGold - dt * 2.0);
-  juice.zoom += ((juice.nowMs < juice.zoomUntil ? 1.03 : 1) - juice.zoom) * Math.min(1, dt * 14);
-  for (const p of juice.particles) {
-    if (!p.alive) continue;
-    p.age += dtMs;
-    if (p.age >= p.life) { p.alive = false; continue; }
+export function shake(fx, amount) { fx.trauma = Math.min(1, fx.trauma + amount); }
+export function flash(fx, color, amount = 0.35) { fx.flashColor = color; fx.flash = Math.max(fx.flash, amount); }
+
+export function updateFx(fx, dt) {
+  for (const p of fx.particles) {
+    p.life += dt;
     p.vy += p.gravity * dt;
     p.x += p.vx * dt;
     p.y += p.vy * dt;
-    if (p.rect) p.angle += p.spin * dt;
   }
-  juice.popups = juice.popups.filter((p) => (p.age += dtMs) < p.life);
-  juice.rings = juice.rings.filter((r) => (r.age += dtMs) < r.life);
-}
-
-export function shakeOffset(juice) {
-  const s = juice.trauma * juice.trauma * 11;
-  if (s < 0.05) return { x: 0, y: 0 };
-  const t = juice.nowMs / 1000;
-  return { x: Math.sin(t * 71) * s, y: Math.cos(t * 83) * s * 0.8 };
-}
-
-export function drawJuice(ctx, juice) {
-  for (const r of juice.rings) {
-    const k = r.age / r.life;
-    ctx.beginPath();
-    ctx.arc(r.x, r.y, 12 + k * r.radius, 0, Math.PI * 2);
-    ctx.strokeStyle = `hsla(46, 100%, 66%, ${0.75 * (1 - k)})`;
-    ctx.lineWidth = 3;
-    ctx.stroke();
-  }
-  for (const p of juice.particles) {
-    if (!p.alive) continue;
-    const fade = 1 - p.age / p.life;
-    ctx.globalAlpha = Math.min(1, fade * 1.6);
-    ctx.fillStyle = p.color;
-    if (p.rect) {
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.angle);
-      ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
-      ctx.restore();
-    } else {
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size * (0.5 + fade * 0.5), 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.globalAlpha = 1;
-  ctx.textAlign = 'center';
-  for (const p of juice.popups) {
-    const k = p.age / p.life;
-    const rise = Math.sin(Math.min(1, k) * Math.PI * 0.62) * 44;
-    ctx.globalAlpha = 1 - k * k;
-    ctx.font = '800 30px system-ui, sans-serif';
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = 'rgba(46,28,2,0.92)';
-    ctx.strokeText(p.text, p.x, p.y - rise);
-    ctx.fillStyle = p.color;
-    ctx.fillText(p.text, p.x, p.y - rise);
-  }
-  ctx.globalAlpha = 1;
+  fx.particles = fx.particles.filter((p) => p.life < p.maxLife);
+  for (const p of fx.popups) { p.life += dt; p.y -= dt * 0.55; }
+  fx.popups = fx.popups.filter((p) => p.life < p.maxLife);
+  for (const r of fx.rings) r.life += dt;
+  fx.rings = fx.rings.filter((r) => r.life < r.maxLife);
+  fx.trauma = Math.max(0, fx.trauma - dt * 1.7);
+  fx.flash = Math.max(0, fx.flash - dt * 1.4);
+  fx.hitPause = Math.max(0, fx.hitPause - dt);
 }
