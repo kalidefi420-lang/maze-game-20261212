@@ -1,81 +1,34 @@
-// The six gardens of the campaign, and the biome palette each one wears.
-// Tools arrive as the gardens deepen: compass first, then chalk, then the
-// warden's garden adds shears and the flare that drives him off.
-export const GARDENS = [
-  {
-    name: 'Dusk Hedge', w: 17, h: 11, keys: 1, thorns: 2, fireflies: 3,
-    warden: false, huntRadius: 0, wardenEvery: 2, shrine: false, par: 1.3,
-    tools: { compass: 3, chalk: 0, shears: 0, flare: 0 },
-    palette: {
-      bg: '#16241a', panel: '#1d2f21', frame: '#2e4a33',
-      floorA: '#f8e0a6', floorB: '#f2cd82', paleA: '#8fa08a', paleB: '#7f927c',
-      seenA: '#c2b184', seenB: '#b3a276',
-      hedge: '#2f6b3c', hedgeDark: '#1c4526', hedgeLight: '#4c9455', berry: '#d94f6a',
-      accent: '#f2c14e', banner: '#24382a',
-    },
-  },
-  {
-    name: 'Chalk Rows', w: 19, h: 13, keys: 1, thorns: 3, fireflies: 4,
-    warden: false, huntRadius: 0, wardenEvery: 2, shrine: true, par: 1.3,
-    tools: { compass: 3, chalk: 6, shears: 0, flare: 0 },
-    palette: {
-      bg: '#2a1a22', panel: '#38222e', frame: '#553243',
-      floorA: '#f8dcb0', floorB: '#f0c48c', paleA: '#9d8f96', paleB: '#8d7f8a',
-      seenA: '#c9ab90', seenB: '#b99c82',
-      hedge: '#6b3a4a', hedgeDark: '#472331', hedgeLight: '#96566a', berry: '#f2c14e',
-      accent: '#ffb3c2', banner: '#402632',
-    },
-  },
-  {
-    name: "Warden's Rows", w: 21, h: 14, keys: 1, thorns: 4, fireflies: 5,
-    warden: true, huntRadius: 5, wardenEvery: 2, shrine: true, par: 1.32,
-    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
-    palette: {
-      bg: '#26190d', panel: '#33220f', frame: '#54401c',
-      floorA: '#fae2a8', floorB: '#f4cc7e', paleA: '#93a08b', paleB: '#82947e',
-      seenA: '#c9b489', seenB: '#baa67b',
-      hedge: '#4a6b2a', hedgeDark: '#2e4718', hedgeLight: '#71963f', berry: '#e2543e',
-      accent: '#ffb03a', banner: '#3d2c12',
-    },
-  },
-  {
-    name: 'Thorn Gallery', w: 23, h: 15, keys: 2, thorns: 6, fireflies: 5,
-    warden: true, huntRadius: 6, wardenEvery: 2, shrine: true, par: 1.32,
-    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
-    palette: {
-      bg: '#0f2626', panel: '#163333', frame: '#245050',
-      floorA: '#f6e0aa', floorB: '#eecb86', paleA: '#7f9a94', paleB: '#6f8c86',
-      seenA: '#b8b18a', seenB: '#a8a17c',
-      hedge: '#1f6b5a', hedgeDark: '#12453a', hedgeLight: '#35967d', berry: '#ff7a59',
-      accent: '#5ee0c0', banner: '#1b3d3a',
-    },
-  },
-  {
-    name: 'Ember Deep', w: 25, h: 16, keys: 2, thorns: 7, fireflies: 6,
-    warden: true, huntRadius: 6, wardenEvery: 2, shrine: true, par: 1.34,
-    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
-    palette: {
-      bg: '#1e1530', panel: '#291d42', frame: '#423064',
-      floorA: '#f8deb0', floorB: '#f0c68c', paleA: '#8d87a3', paleB: '#7d7594',
-      seenA: '#c2a98f', seenB: '#b29a81',
-      hedge: '#4a3a7a', hedgeDark: '#2e2352', hedgeLight: '#6d57a8', berry: '#ffb03a',
-      accent: '#c9a7ff', banner: '#31234e',
-    },
-  },
-  {
-    name: 'Dawn Gate', w: 27, h: 17, keys: 2, thorns: 8, fireflies: 6,
-    warden: true, huntRadius: 5, wardenEvery: 1, shrine: true, par: 1.34,
-    tools: { compass: 3, chalk: 6, shears: 2, flare: 2 },
-    palette: {
-      bg: '#2b1f0e', panel: '#3a2b13', frame: '#5f471d',
-      floorA: '#fce6ae', floorB: '#f6d284', paleA: '#a39a80', paleB: '#948b72',
-      seenA: '#d0ba8a', seenB: '#c0aa7c',
-      hedge: '#5a7a2e', hedgeDark: '#3a521c', hedgeLight: '#84a844', berry: '#e2543e',
-      accent: '#ffd75e', banner: '#463416',
-    },
-  },
-];
+// VESPER — nine night gardens. Garden table, palettes, scoring constants.
+// Palettes are lit saturated mid-tones (field research: strongest covers sit
+// near luminance 0.44, fully revealed) — rich colour, never near-black.
+export const W = 1280, H = 720, TOP = 56;
+export const MAZE_X = 10, MAZE_Y = 66, MAZE_W = 922, MAZE_H = 644;
+export const RAIL_X = 944, RAIL_W = 326;
 
-export const TOTAL_FIREFLIES = GARDENS.reduce((sum, g) => sum + g.fireflies, 0);
-export const CHAIN_WINDOW = 18; // moves to keep a firefly chain alive
-export const CHAIN_MAX = 5;
+export const GARDENS = [
+  { name: 'First Dusk',    cols: 15, rows: 10, keys: 1, thorns: 2, motes: 3, sentinel: 0, floorMat: 'stone',
+    pal: { floor: '#7d9cc4', floor2: '#7292bc', wall: '#33507e', wallTop: '#5b7fb2', wallDark: '#22365a', bg: '#1d2c4e', accent: '#ffd76a' } },
+  { name: 'Chalk Hollow',  cols: 17, rows: 11, keys: 1, thorns: 3, motes: 4, sentinel: 0, floorMat: 'moss',
+    pal: { floor: '#6fbfa5', floor2: '#62b298', wall: '#1f6f5c', wallTop: '#3aa88a', wallDark: '#14493c', bg: '#123c33', accent: '#ffe27a' } },
+  { name: 'Sentinel Rows', cols: 17, rows: 11, keys: 1, thorns: 4, motes: 5, sentinel: 1, floorMat: 'tiles',
+    pal: { floor: '#b5cc8e', floor2: '#a7c07e', wall: '#41763c', wallTop: '#6cab5f', wallDark: '#2b5228', bg: '#24401f', accent: '#ffb84d' } },
+  { name: 'Rose Vault',    cols: 17, rows: 11, keys: 2, thorns: 5, motes: 5, sentinel: 1, floorMat: 'tiles',
+    pal: { floor: '#c48bb0', floor2: '#b87ea2', wall: '#6e3460', wallTop: '#9c5686', wallDark: '#4c2342', bg: '#3c1c34', accent: '#ffd76a' } },
+  { name: 'Amber Deep',    cols: 19, rows: 12, keys: 2, thorns: 6, motes: 6, sentinel: 2, floorMat: 'sand',
+    pal: { floor: '#e0b26a', floor2: '#d6a65c', wall: '#8a5a28', wallTop: '#bc843f', wallDark: '#5f3d1a', bg: '#45300f', accent: '#fff0b0' } },
+  { name: 'Violet Stair',  cols: 19, rows: 12, keys: 2, thorns: 6, motes: 6, sentinel: 2, floorMat: 'stone',
+    pal: { floor: '#9a8fd0', floor2: '#8d81c4', wall: '#4c3f8a', wallTop: '#7463ba', wallDark: '#332a5f', bg: '#2a2350', accent: '#ffd76a' } },
+  { name: 'Thorn Court',   cols: 19, rows: 12, keys: 2, thorns: 7, motes: 7, sentinel: 3, floorMat: 'sand',
+    pal: { floor: '#e3b08d', floor2: '#d9a37e', wall: '#7e2f3a', wallTop: '#ad4c58', wallDark: '#571f28', bg: '#421a20', accent: '#ffd76a' } },
+  { name: 'Gloam Reach',   cols: 21, rows: 13, keys: 2, thorns: 8, motes: 7, sentinel: 3, floorMat: 'moss',
+    pal: { floor: '#5fa8b5', floor2: '#5399a6', wall: '#175263', wallTop: '#2f8296', wallDark: '#0f3844', bg: '#0e303c', accent: '#ffd76a' } },
+  { name: 'Dawn Gate',     cols: 23, rows: 14, keys: 2, thorns: 8, motes: 8, sentinel: 4, floorMat: 'tiles',
+    pal: { floor: '#eed9a0', floor2: '#e4cb8c', wall: '#9a7430', wallTop: '#c9a24f', wallDark: '#6b501f', bg: '#4d3a12', accent: '#ff9d5c' } },
+];
+// sentinel speed tier -> player steps per sentinel step (hunting / patrol)
+export const SENTINEL_STEP = [0, 4, 3, 2, 2];
+export const SCORE = { mote: 100, key: 200, door: 150, shrine: 400, relic: 750, clear: 800 };
+export const CHAIN_WINDOW = 18;          // moves to keep a mote chain alive
+export const TOOLS = { compass: 3, chalk: 6, shears: 2, flare: 2 };
+export const fmt = (n) => Math.round(n).toLocaleString('en-US');
+export const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;

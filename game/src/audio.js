@@ -1,53 +1,42 @@
-// Tiny WebAudio synth: every sound is two oscillators and an envelope.
-// Starts muted (autoplay policy and good manners); M wakes it up.
-export function makeAudio() {
-  return { ctx: null, muted: true, step: 0 };
-}
-
-function tone(audio, freq, dur, type = 'sine', gain = 0.08, slideTo = null, delay = 0) {
-  if (audio.muted || !audio.ctx) return;
-  const t = audio.ctx.currentTime + delay;
-  const osc = audio.ctx.createOscillator();
-  const amp = audio.ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, t);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t + dur);
-  amp.gain.setValueAtTime(gain, t);
-  amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  osc.connect(amp).connect(audio.ctx.destination);
-  osc.start(t);
-  osc.stop(t + dur + 0.02);
-}
-
-export function toggleMute(audio) {
-  audio.muted = !audio.muted;
-  if (!audio.muted && !audio.ctx) {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) audio.ctx = new AC();
-  }
-  if (audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume();
-  return audio.muted;
-}
-
-export function sfx(audio, kind, n = 1) {
-  audio.step++;
-  const wobble = 1 + ((audio.step % 5) - 2) * 0.03; // pitch variety, no dice
-  switch (kind) {
-    case 'step': tone(audio, 210 * wobble, 0.05, 'triangle', 0.015); break;
-    case 'bump': tone(audio, 110, 0.09, 'square', 0.03, 80); break;
-    case 'key': tone(audio, 880, 0.12, 'sine', 0.07); tone(audio, 1318, 0.18, 'sine', 0.07, null, 0.08); break;
-    case 'door': tone(audio, 196, 0.3, 'triangle', 0.09, 392); tone(audio, 784, 0.22, 'sine', 0.06, null, 0.16); break;
-    case 'locked': tone(audio, 164, 0.14, 'square', 0.04, 130); break;
-    case 'firefly': tone(audio, 660 * Math.pow(1.122, n), 0.16, 'sine', 0.07, 990 * Math.pow(1.122, n)); break;
-    case 'chalk': tone(audio, 1400 * wobble, 0.05, 'triangle', 0.03, 900); break;
-    case 'shears': tone(audio, 2400, 0.07, 'sawtooth', 0.035, 700); tone(audio, 1800, 0.09, 'sawtooth', 0.03, 500, 0.09); break;
-    case 'flare': tone(audio, 520, 0.4, 'sawtooth', 0.05, 1560); break;
-    case 'compass': tone(audio, 1046, 0.2, 'sine', 0.05, 1568); break;
-    case 'shrine': [523, 659, 784].forEach((f, i) => tone(audio, f, 0.24, 'sine', 0.06, null, i * 0.09)); break;
-    case 'hurt': tone(audio, 320, 0.28, 'sawtooth', 0.08, 90); break;
-    case 'clear': [523, 659, 784, 1046].forEach((f, i) => tone(audio, f, 0.3, 'triangle', 0.08, null, i * 0.11)); break;
-    case 'win': [523, 659, 784, 1046, 1318].forEach((f, i) => tone(audio, f, 0.42, 'triangle', 0.09, null, i * 0.13)); break;
-    case 'over': [392, 330, 262, 196].forEach((f, i) => tone(audio, f, 0.4, 'triangle', 0.08, null, i * 0.16)); break;
-    default: break;
-  }
-}
+// WebAudio synth SFX. Starts muted; M (or the SOUND button) unmutes.
+// Pitch is nudged ±10% per play so repeats never sound stamped-out.
+let ctx = null;
+export const audio = {
+  muted: true,
+  toggle() {
+    this.muted = !this.muted;
+    if (!this.muted && !ctx) { try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { ctx = null; } }
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+    return this.muted;
+  },
+  tone(freq, dur = 0.12, type = 'sine', gain = 0.08, slide = 0) {
+    if (this.muted || !ctx) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq * (0.95 + Math.random() * 0.1), t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), t + dur);
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(ctx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  play(type, data = {}) {
+    switch (type) {
+      case 'mote': this.tone(660 + (data.chain || 1) * 90, 0.14, 'sine', 0.09, 220); break;
+      case 'key': this.tone(880, 0.16, 'triangle', 0.1); setTimeout(() => this.tone(1320, 0.18, 'triangle', 0.09), 70); break;
+      case 'door': this.tone(220, 0.35, 'triangle', 0.12, 180); break;
+      case 'locked': case 'bump': this.tone(140, 0.09, 'square', 0.045); break;
+      case 'shears': this.tone(1500, 0.07, 'square', 0.05, -900); break;
+      case 'flare': this.tone(500, 0.4, 'sawtooth', 0.06, 900); break;
+      case 'dash': this.tone(320, 0.16, 'sine', 0.07, 380); break;
+      case 'hurt': this.tone(200, 0.3, 'sawtooth', 0.11, -120); break;
+      case 'shrine': case 'relic': [523, 659, 784].forEach((f, i) => setTimeout(() => this.tone(f, 0.22, 'triangle', 0.09), i * 80)); break;
+      case 'spotted': this.tone(980, 0.2, 'square', 0.06, -300); break;
+      case 'clear': case 'win': [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => this.tone(f, 0.3, 'triangle', 0.1), i * 110)); break;
+      case 'over': [392, 330, 262].forEach((f, i) => setTimeout(() => this.tone(f, 0.35, 'triangle', 0.09), i * 160)); break;
+      case 'compass': this.tone(740, 0.18, 'sine', 0.07, 160); break;
+      case 'chalk': this.tone(1100, 0.05, 'square', 0.03); break;
+    }
+  },
+};

@@ -1,106 +1,88 @@
-// Keyboard and pointer. Every input funnels into the same world actions
-// the autopilot uses, so a click, a key and a staged shot are one game.
-import { DIRS, bfsPath, edgeKey } from './maze.js';
-import {
-  step, queueStep, useTool, shearWall, walkTo, togglePause, toggleSound,
-  continueGarden, restartRun, playerPassable,
-} from './world.js';
-import { mazeGeom, VW, VH } from './render.js';
+// Input: keyboard (WASD/arrows + tools), mouse (click adjacent, click visited
+// cell to auto-walk, click adjacent wall to shear), on-canvas buttons.
+import { bfs, pathTo, idx, DIRS } from './maze.js';
+import { layout, hitButtons } from './render.js';
 
-const KEY_DIRS = {
-  ArrowRight: DIRS[0], KeyD: DIRS[0],
-  ArrowLeft: DIRS[1], KeyA: DIRS[1],
-  ArrowDown: DIRS[2], KeyS: DIRS[2],
-  ArrowUp: DIRS[3], KeyW: DIRS[3],
-};
-
-export function attachInput(canvas, state, toLogical) {
-  window.addEventListener('keydown', (ev) => {
-    const dir = KEY_DIRS[ev.code];
-    if (dir) {
-      ev.preventDefault();
-      if (state.mode === 'play') queueStep(state, dir);
-      return;
-    }
-    switch (ev.code) {
-      case 'Space':
-        ev.preventDefault();
-        if (state.mode === 'play') useTool(state, 'shears');
-        else if (state.mode === 'pause') togglePause(state);
-        else continueGarden(state);
-        break;
-      case 'Enter':
-        if (state.mode !== 'play') continueGarden(state);
-        break;
-      case 'KeyC': useTool(state, 'compass'); break;
-      case 'KeyX': useTool(state, 'chalk'); break;
-      case 'KeyF': useTool(state, 'shears'); break;
-      case 'KeyQ': useTool(state, 'flare'); break;
-      case 'KeyP': togglePause(state); break;
-      case 'KeyM': toggleSound(state); break;
-      case 'KeyR': if (state.mode !== 'title') restartRun(state); break;
-      default: break;
-    }
-  });
-
-  const cellAt = (ev) => {
-    const pt = toLogical(ev);
-    if (!pt) return null;
-    const g = mazeGeom(state);
-    const x = Math.floor((pt.x - g.ox) / g.cell);
-    const y = Math.floor((pt.y - g.oy) / g.cell);
-    if (x < 0 || y < 0 || x >= state.maze.w || y >= state.maze.h) return null;
-    return { x, y, pt };
+const KEY_DIRS = { KeyW: 0, ArrowUp: 0, KeyD: 1, ArrowRight: 1, KeyS: 2, ArrowDown: 2, KeyA: 3, ArrowLeft: 3 };
+export function attachInput(world, canvas, hooks) {
+  const held = [];
+  let lastTap = { d: -1, t: 0 };
+  const pressDir = (d) => {
+    const now = performance.now();
+    if (lastTap.d === d && now - lastTap.t < 280 && world.mode === 'play') world.useDash(d);
+    lastTap = { d, t: now };
+    world.queueDir(d);
   };
-
-  canvas.addEventListener('pointermove', (ev) => {
-    if (state.mode !== 'play') { state.hoverPath = null; return; }
-    const hit = cellAt(ev);
-    if (!hit) { state.hoverPath = null; return; }
-    state.hoverPath = bfsPath(state.maze, state.player, hit, playerPassable(state));
-  });
-
-  canvas.addEventListener('pointerdown', (ev) => {
-    const pt = toLogical(ev);
-    if (!pt) return;
-    for (const b of state.buttons) {
-      if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) {
-        pressButton(state, b.id);
-        return;
-      }
-    }
-    if (state.mode === 'title') { continueGarden(state); return; }
-    if (state.mode !== 'play') return;
-    const hit = cellAt(ev);
-    if (!hit) return;
-    const p = state.player;
-    const dx = hit.x - p.x, dy = hit.y - p.y;
-    if (Math.abs(dx) + Math.abs(dy) === 1) {
-      const dir = { x: dx, y: dy };
-      const ek = edgeKey(p.x, p.y, hit.x, hit.y);
-      // Clicking the hedge itself is the shears gesture.
-      if (state.maze.walls.has(ek) && !state.sheared.has(ek) && state.tools.shears > 0) {
-        p.facing = dir;
-        shearWall(state, dir);
-      } else {
-        state.autoPath = [];
-        step(state, dir);
-      }
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) { if (KEY_DIRS[e.code] !== undefined) e.preventDefault(); return; }
+    const d = KEY_DIRS[e.code];
+    if (d !== undefined) {
+      e.preventDefault();
+      if (!held.includes(d)) held.push(d);
+      if (world.mode === 'play') pressDir(d);
       return;
     }
-    walkTo(state, hit);
+    switch (e.code) {
+      case 'Space': e.preventDefault(); hooks.primary(); break;
+      case 'KeyC': world.useCompass(); break;
+      case 'KeyX': world.useChalk(); break;
+      case 'KeyF': world.useShears(); break;
+      case 'KeyQ': world.useFlare(); break;
+      case 'ShiftLeft': case 'ShiftRight': world.useDash(); break;
+      case 'KeyP': hooks.pause(); break;
+      case 'KeyM': hooks.mute(); break;
+      case 'KeyR': hooks.restart(); break;
+    }
   });
+  window.addEventListener('keyup', (e) => {
+    const d = KEY_DIRS[e.code];
+    if (d !== undefined) { const i = held.indexOf(d); if (i >= 0) held.splice(i, 1); }
+  });
+  const toCanvas = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * 1280 / r.width, y: (e.clientY - r.top) * 720 / r.height };
+  };
+  const cellAt = (pt) => {
+    const L = layout(world);
+    const x = Math.floor((pt.x - L.ox) / L.cell), y = Math.floor((pt.y - L.oy) / L.cell);
+    return x >= 0 && y >= 0 && x < world.lvl.cols && y < world.lvl.rows ? { x, y } : null;
+  };
+  canvas.addEventListener('mousemove', (e) => {
+    hooks.view.hoverPath = null;
+    if (world.mode !== 'play') return;
+    const c = cellAt(toCanvas(e));
+    if (!c || !world.visited.has(idx(world.lvl, c.x, c.y))) return;
+    const r = bfs(world.lvl, world.player.x, world.player.y);
+    hooks.view.hoverPath = pathTo(world.lvl, r, c.x, c.y);
+  });
+  canvas.addEventListener('click', (e) => {
+    const pt = toCanvas(e);
+    for (const b of hitButtons) {
+      if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) { hooks.button(b.id); return; }
+    }
+    if (world.mode === 'title') { hooks.primary(); return; }
+    if (world.mode !== 'play') return;
+    const c = cellAt(pt);
+    if (!c) return;
+    const p = world.player;
+    const d = DIRS.findIndex((dd) => p.x + dd.dx === c.x && p.y + dd.dy === c.y);
+    if (d >= 0) {
+      if (world.lvl.walls[idx(world.lvl, p.x, p.y)] & DIRS[d].bit) world.useShears(d);
+      else pressDir(d);
+      return;
+    }
+    if (world.visited.has(idx(world.lvl, c.x, c.y))) {
+      const r = bfs(world.lvl, p.x, p.y);
+      const path = pathTo(world.lvl, r, c.x, c.y);
+      if (path) world.setPath(path);
+    }
+  });
+  return {
+    // Held-key continuous movement, fed once per frame by the main loop.
+    feedHeld() {
+      if (world.mode !== 'play' || !held.length) return;
+      if (!world.player.moving && !world.player.path.length && !world.player.queue.length)
+        world.queueDir(held[held.length - 1]);
+    },
+  };
 }
-
-export function pressButton(state, id) {
-  if (id.startsWith('tool-')) useTool(state, id.slice(5));
-  else if (id === 'pause') togglePause(state);
-  else if (id === 'restart') restartRun(state);
-  else if (id === 'mute') toggleSound(state);
-  else if (id === 'panel-main') {
-    if (state.mode === 'pause') togglePause(state);
-    else continueGarden(state);
-  }
-}
-
-export { VW, VH };
